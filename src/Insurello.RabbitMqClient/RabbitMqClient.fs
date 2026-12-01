@@ -760,7 +760,6 @@ module Consumer =
 
     let messageRoutingKey (ReceivedMessage (message, _): ReceivedMessage) : string = message.routingKey
 
-    /// Empty when the message has no headers.
     let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : MessageHeaders = message.headers
 
     let reply
