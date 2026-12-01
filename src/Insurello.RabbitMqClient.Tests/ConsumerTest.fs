@@ -69,36 +69,39 @@ let ``Deleting the consumed queue reports an unexpected consumer unregistered`` 
     let queueName = Helpers.uniqueName "consumer-queue-deleted"
 
     async {
-        let unexpectedEvent =
-            TaskCompletionSource<RabbitMqClient.UnexpectedEvent> TaskCreationOptions.RunContinuationsAsynchronously
+        try
+            let unexpectedEvent =
+                TaskCompletionSource<RabbitMqClient.UnexpectedEvent> TaskCreationOptions.RunContinuationsAsynchronously
 
-        use! connection =
-            {
-                Helpers.connectionConfig (Helpers.uniqueName "consumer-queue-deleted") with
-                    onUnexpectedEvent = fun event -> async { unexpectedEvent.TrySetResult event |> ignore }
-            }
-            |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+            use! connection =
+                {
+                    Helpers.connectionConfig (Helpers.uniqueName "consumer-queue-deleted") with
+                        onUnexpectedEvent = fun event -> async { unexpectedEvent.TrySetResult event |> ignore }
+                }
+                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
 
-        let! _ =
-            connection
-            |> RabbitMqClient.Consumer.init {
-                queueName = queueName
-                bindings = []
-                messageTimeToLive = None
-                prefetchCount = 1us
-                queueType = RabbitMqClient.Consumer.Quorum
-                onMessageReceived = RabbitMqClient.Consumer.ack
-            }
+            let! _ =
+                connection
+                |> RabbitMqClient.Consumer.init {
+                    queueName = queueName
+                    bindings = []
+                    messageTimeToLive = None
+                    prefetchCount = 1us
+                    queueType = RabbitMqClient.Consumer.Quorum
+                    onMessageReceived = RabbitMqClient.Consumer.ack
+                }
 
-        do! managementApiClient.deleteQueue queueName
+            do! managementApiClient.deleteQueue queueName
 
-        match!
-            unexpectedEvent.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
-            |> Async.AwaitTask
-        with
-        | RabbitMqClient.UnexpectedConsumerUnregistered details -> Assert.Equal (queueName, details.queueName)
+            match!
+                unexpectedEvent.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+            with
+            | RabbitMqClient.UnexpectedConsumerUnregistered details -> Assert.Equal (queueName, details.queueName)
 
-        | other -> Assert.Fail $"Expected UnexpectedConsumerUnregistered, got %A{other}"
+            | other -> Assert.Fail $"Expected UnexpectedConsumerUnregistered, got %A{other}"
+        finally
+            managementApiClient.deleteQueue queueName |> Async.RunSynchronously
     }
 
 [<Fact>]

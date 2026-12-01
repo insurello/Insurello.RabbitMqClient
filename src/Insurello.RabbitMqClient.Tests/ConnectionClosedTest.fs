@@ -234,9 +234,13 @@ let ``Recovering from a forced close doesn't report an unexpected event`` () =
 
             let rec waitUntilIsOpen (isOpen: bool) (attemptsLeft: int) : Async<unit> =
                 async {
-                    if RabbitMqClient.Connection.isOpen connection <> isOpen && attemptsLeft > 0 then
-                        do! Async.Sleep 50
-                        return! waitUntilIsOpen isOpen (attemptsLeft - 1)
+                    if RabbitMqClient.Connection.isOpen connection <> isOpen then
+                        if attemptsLeft = 0 then
+                            return failwith $"Expected the connection to become isOpen = %b{isOpen}"
+
+                        else
+                            do! Async.Sleep 50
+                            return! waitUntilIsOpen isOpen (attemptsLeft - 1)
                 }
 
             do! waitUntilIsOpen false 400
@@ -247,6 +251,9 @@ let ``Recovering from a forced close doesn't report an unexpected event`` () =
             do!
                 secondDelivery.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
                 |> Async.AwaitTask
+
+            // The replaced channels' consumer dispatchers can report a shutdown after the recovered channel has delivered.
+            do! Async.Sleep 1000
 
             Assert.Empty unexpectedEvents
         finally

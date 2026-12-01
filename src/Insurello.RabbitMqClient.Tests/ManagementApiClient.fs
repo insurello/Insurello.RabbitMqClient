@@ -6,6 +6,7 @@ open Insurello.RabbitMqClient
 type Client = {
     /// Makes the broker close the connection with 320 CONNECTION_FORCED, the same as when a node is restarted.
     forceCloseConnection: string -> Async<unit>
+    /// Does nothing if the queue doesn't exist.
     deleteQueue: string -> Async<unit>
 }
 
@@ -64,7 +65,8 @@ let private deleteQueue (httpClient: System.Net.Http.HttpClient) (vhost: string)
                 $"queues/%s{System.Uri.EscapeDataString vhost}/%s{System.Uri.EscapeDataString queueName}"
             |> Async.AwaitTask
 
-        response.EnsureSuccessStatusCode () |> ignore
+        if response.StatusCode <> System.Net.HttpStatusCode.NotFound then
+            response.EnsureSuccessStatusCode () |> ignore
     }
 
 /// Uses the same node, vhost and credentials as the connections.
