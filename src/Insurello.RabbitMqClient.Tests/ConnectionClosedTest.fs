@@ -1,6 +1,7 @@
 module Insurello.RabbitMqClient.Tests.ConnectionClosedTest
 
 open Insurello.RabbitMqClient
+open Microsoft.Extensions.Logging
 open System.Threading.Tasks
 open Xunit
 
@@ -189,12 +190,14 @@ let ``Recovering from a forced close doesn't report an unexpected event`` () =
             let unexpectedEvents =
                 System.Collections.Concurrent.ConcurrentQueue<RabbitMqClient.UnexpectedEvent> ()
 
+            let logger = CapturingLogger.CapturingLogger ()
+
             use! connection =
                 {
                     Helpers.connectionConfig connectionName with
                         onUnexpectedEvent = fun event -> async { unexpectedEvents.Enqueue event }
                 }
-                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+                |> RabbitMqClient.Connection.init logger
 
             let! publishClient = RabbitMqClient.Publish.init "TestPublishClient" connection
 
@@ -232,19 +235,14 @@ let ``Recovering from a forced close doesn't report an unexpected event`` () =
 
             do! managementApiClient.forceCloseConnection connectionName
 
-            let rec waitUntilIsOpen (isOpen: bool) (attemptsLeft: int) : Async<unit> =
-                async {
-                    if RabbitMqClient.Connection.isOpen connection <> isOpen then
-                        if attemptsLeft = 0 then
-                            return failwith $"Expected the connection to become isOpen = %b{isOpen}"
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Warning "Will try to automatically recover"
 
-                        else
-                            do! Async.Sleep 50
-                            return! waitUntilIsOpen isOpen (attemptsLeft - 1)
-                }
-
-            do! waitUntilIsOpen false 400
-            do! waitUntilIsOpen true 400
+            // Logged once every channel has recovered.
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Information "Connection recovery succeeded"
 
             do! publish publishClient queueName
 
@@ -477,9 +475,13 @@ let ``A delayed nack logs a warning when the connection closes during the delay`
 
             do! managementApiClient.forceCloseConnection connectionName
 
-            do! logger |> CapturingLogger.waitForWarning "Skipped delayed nacking of message"
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Warning "Skipped delayed nacking of message"
 
-            do! logger |> CapturingLogger.waitForWarning "because the connection is closed"
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Warning "because the connection is closed"
         finally
             managementApiClient.deleteQueue queueName |> Async.RunSynchronously
     }

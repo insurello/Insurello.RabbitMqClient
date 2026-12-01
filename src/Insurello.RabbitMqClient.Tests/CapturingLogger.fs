@@ -26,17 +26,18 @@ type CapturingLogger() =
             ) : unit =
             entries.Enqueue ((logLevel, formatter.Invoke (state, exn)))
 
-/// Waits until a warning containing the text has been logged. Fails after 10 seconds.
-let waitForWarning (containing: string) (logger: CapturingLogger) : Async<unit> =
+/// Waits until an entry with the level and containing the text has been logged. Fails after 10 seconds.
+let waitForLog (logLevel: LogLevel) (containing: string) (logger: CapturingLogger) : Async<unit> =
     let rec poll (attemptsLeft: int) : Async<unit> =
         async {
             let found =
                 logger.Entries
-                |> List.exists (fun (level, message) -> level = LogLevel.Warning && message.Contains containing)
+                |> List.exists (fun (level, message) -> level = logLevel && message.Contains containing)
 
             if not found then
                 if attemptsLeft = 0 then
-                    return failwith $"No warning containing \"%s{containing}\" was logged. Logged: %A{logger.Entries}"
+                    return
+                        failwith $"No %A{logLevel} containing \"%s{containing}\" was logged. Logged: %A{logger.Entries}"
                 else
                     do! Async.Sleep 100
                     return! poll (attemptsLeft - 1)

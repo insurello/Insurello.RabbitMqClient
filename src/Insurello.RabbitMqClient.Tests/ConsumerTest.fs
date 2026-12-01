@@ -17,9 +17,11 @@ let ``Received message headers are readable after the message handler returns`` 
                 Helpers.connectionConfig (Helpers.uniqueName "consumer-headers")
                 |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
 
-            let messageReceived =
-                TaskCompletionSource<RabbitMqClient.Consumer.ReceivedMessage>
-                    TaskCreationOptions.RunContinuationsAsynchronously
+            let receivedMessages =
+                System.Collections.Concurrent.ConcurrentQueue<RabbitMqClient.Consumer.ReceivedMessage> ()
+
+            let secondMessageReceived =
+                TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
 
             let! _ =
                 connection
@@ -33,30 +35,35 @@ let ``Received message headers are readable after the message handler returns`` 
                         fun message ->
                             async {
                                 do! RabbitMqClient.Consumer.ack message
-                                messageReceived.TrySetResult message |> ignore
+                                receivedMessages.Enqueue message
+
+                                if receivedMessages.Count = 2 then
+                                    secondMessageReceived.TrySetResult () |> ignore
                             }
                 }
 
             let! publishClient = RabbitMqClient.Publish.init "TestPublishClient" connection
 
-            let! publishResult =
-                publishClient
-                |> RabbitMqClient.Publish.publish {
-                    queue = queueName
-                    headers = [ "some-header", "some value" ]
-                    body = RabbitMqClient.Publish.Json "{}"
-                    timeout = System.TimeSpan.FromSeconds 5.
-                }
+            for headers in [ [ "some-header", "some value" ]; [] ] do
+                let! publishResult =
+                    publishClient
+                    |> RabbitMqClient.Publish.publish {
+                        queue = queueName
+                        headers = headers
+                        body = RabbitMqClient.Publish.Json "{}"
+                        timeout = System.TimeSpan.FromSeconds 5.
+                    }
 
-            match publishResult with
-            | Ok () -> ()
-            | Error error -> Assert.Fail (RabbitMqClient.Publish.publishErrorToString error)
+                match publishResult with
+                | Ok () -> ()
+                | Error error -> Assert.Fail (RabbitMqClient.Publish.publishErrorToString error)
 
-            let! message =
-                messageReceived.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+            // A channel runs one message handler at a time, so the first handler has returned once the second message is received.
+            do!
+                secondMessageReceived.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
                 |> Async.AwaitTask
 
-            match (RabbitMqClient.Consumer.messageHeaders message).TryGetValue "some-header" with
+            match (RabbitMqClient.Consumer.messageHeaders (Seq.head receivedMessages)).TryGetValue "some-header" with
             | true, (:? (byte[]) as bytes) -> Assert.Equal ("some value", System.Text.Encoding.UTF8.GetString bytes)
 
             | _, other -> Assert.Fail $"Expected some-header as bytes, got %A{other}"
