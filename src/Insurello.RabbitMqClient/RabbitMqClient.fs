@@ -296,12 +296,23 @@ module Consumer =
         routingKey: string
         messageId: string
         replyTo: string
-        headers: MessageHeaders
+        headers: System.Collections.Generic.IDictionary<string, obj>
         body: string
     }
 
-    /// Header values are as decoded by RabbitMQ.Client, e.g. strings are `byte[]` and lists are `IList`.
-    and MessageHeaders = System.Collections.Generic.IReadOnlyDictionary<string, obj>
+    and [<RequireQualifiedAccess>] HeaderValue =
+        /// AMQP doesn't specify an encoding, decoded as UTF-8.
+        | String of string
+        | Bytes of byte[]
+        | Integer of int64
+        | Float of double
+        | Decimal of decimal
+        | Bool of bool
+        /// Kind is `Utc`.
+        | Timestamp of System.DateTime
+        | List of List<HeaderValue>
+        | Map of Map<string, HeaderValue>
+        | Null
 
     type ReplyMessage = {
         headers: List<string * string>
@@ -479,10 +490,7 @@ module Consumer =
                                             messageId = eventArgs.BasicProperties.MessageId
                                             replyTo = eventArgs.BasicProperties.ReplyTo
                                             // Unlike the body, RabbitMQ.Client parses the headers into new objects, so no copy is needed.
-                                            headers =
-                                                match eventArgs.BasicProperties.Headers with
-                                                | null -> System.Collections.ObjectModel.ReadOnlyDictionary.Empty
-                                                | headers -> System.Collections.ObjectModel.ReadOnlyDictionary headers
+                                            headers = eventArgs.BasicProperties.Headers
                                             // Ensure the message body is copied.
                                             body = System.Text.Encoding.UTF8.GetString eventArgs.Body.Span
                                         },
@@ -757,7 +765,45 @@ module Consumer =
 
     let messageRoutingKey (ReceivedMessage (message, _): ReceivedMessage) : string = message.routingKey
 
-    let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : MessageHeaders = message.headers
+    let rec private toHeaderValue: obj -> HeaderValue =
+        function
+        | null -> HeaderValue.Null
+        | :? (byte[]) as bytes -> HeaderValue.String (System.Text.Encoding.UTF8.GetString bytes)
+        | :? BinaryTableValue as binary -> HeaderValue.Bytes binary.Bytes
+        | :? sbyte as value -> HeaderValue.Integer (int64 value)
+        | :? byte as value -> HeaderValue.Integer (int64 value)
+        | :? int16 as value -> HeaderValue.Integer (int64 value)
+        | :? uint16 as value -> HeaderValue.Integer (int64 value)
+        | :? int32 as value -> HeaderValue.Integer (int64 value)
+        | :? uint32 as value -> HeaderValue.Integer (int64 value)
+        | :? int64 as value -> HeaderValue.Integer value
+        | :? float32 as value -> HeaderValue.Float (float value)
+        | :? float as value -> HeaderValue.Float value
+        | :? decimal as value -> HeaderValue.Decimal value
+        | :? bool as value -> HeaderValue.Bool value
+        | :? AmqpTimestamp as timestamp ->
+            HeaderValue.Timestamp (System.DateTimeOffset.FromUnixTimeSeconds(timestamp.UnixTime).UtcDateTime)
+
+        | :? System.Collections.Generic.IDictionary<string, obj> as map ->
+            map
+            |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
+            |> Map.ofSeq
+            |> HeaderValue.Map
+
+        | :? System.Collections.IList as list ->
+            list |> Seq.cast<obj> |> Seq.map toHeaderValue |> List.ofSeq |> HeaderValue.List
+
+        // RabbitMQ.Client only decodes to the types above.
+        | other -> HeaderValue.String (string other)
+
+    let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : Map<string, HeaderValue> =
+        match message.headers with
+        | null -> Map.empty
+
+        | headers ->
+            headers
+            |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
+            |> Map.ofSeq
 
     let reply
         (replyMessage: ReplyMessage)
