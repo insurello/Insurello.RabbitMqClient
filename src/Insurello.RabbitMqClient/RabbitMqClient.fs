@@ -300,7 +300,7 @@ module Consumer =
         body: string
     }
 
-    /// Header values are as decoded by RabbitMQ.Client, e.g. strings are `byte[]`, nested maps are `IDictionary<string, obj>` and lists are `IList`.
+    /// Header values are as decoded by RabbitMQ.Client, e.g. strings are `byte[]` and lists are `IList`.
     and MessageHeaders = System.Collections.Generic.IReadOnlyDictionary<string, obj>
 
     type ReplyMessage = {
