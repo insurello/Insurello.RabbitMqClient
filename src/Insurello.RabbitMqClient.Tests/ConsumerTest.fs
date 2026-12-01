@@ -63,3 +63,99 @@ let ``Received message headers are readable after the message handler returns`` 
         finally
             managementApiClient.deleteQueue queueName |> Async.RunSynchronously
     }
+
+[<Fact>]
+let ``Deleting the consumed queue reports an unexpected consumer unregistered`` () =
+    let queueName = Helpers.uniqueName "consumer-queue-deleted"
+
+    async {
+        let unexpectedEvent =
+            TaskCompletionSource<RabbitMqClient.UnexpectedEvent> TaskCreationOptions.RunContinuationsAsynchronously
+
+        use! connection =
+            {
+                Helpers.connectionConfig (Helpers.uniqueName "consumer-queue-deleted") with
+                    onUnexpectedEvent = fun event -> async { unexpectedEvent.TrySetResult event |> ignore }
+            }
+            |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+
+        let! _ =
+            connection
+            |> RabbitMqClient.Consumer.init {
+                queueName = queueName
+                bindings = []
+                messageTimeToLive = None
+                prefetchCount = 1us
+                queueType = RabbitMqClient.Consumer.Quorum
+                onMessageReceived = RabbitMqClient.Consumer.ack
+            }
+
+        do! managementApiClient.deleteQueue queueName
+
+        match!
+            unexpectedEvent.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+            |> Async.AwaitTask
+        with
+        | RabbitMqClient.UnexpectedConsumerUnregistered details -> Assert.Equal (queueName, details.queueName)
+
+        | other -> Assert.Fail $"Expected UnexpectedConsumerUnregistered, got %A{other}"
+    }
+
+[<Fact>]
+let ``Acking a message twice reports an unexpected channel closed`` () =
+    let queueName = Helpers.uniqueName "consumer-double-ack"
+
+    async {
+        try
+            let unexpectedEvent =
+                TaskCompletionSource<RabbitMqClient.UnexpectedEvent> TaskCreationOptions.RunContinuationsAsynchronously
+
+            use! connection =
+                {
+                    Helpers.connectionConfig (Helpers.uniqueName "consumer-double-ack") with
+                        onUnexpectedEvent = fun event -> async { unexpectedEvent.TrySetResult event |> ignore }
+                }
+                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+
+            let! _ =
+                connection
+                |> RabbitMqClient.Consumer.init {
+                    queueName = queueName
+                    bindings = []
+                    messageTimeToLive = None
+                    prefetchCount = 1us
+                    queueType = RabbitMqClient.Consumer.Quorum
+                    onMessageReceived =
+                        fun message ->
+                            async {
+                                do! RabbitMqClient.Consumer.ack message
+                                do! RabbitMqClient.Consumer.ack message
+                            }
+                }
+
+            let! publishClient = RabbitMqClient.Publish.init "TestPublishClient" connection
+
+            let! publishResult =
+                publishClient
+                |> RabbitMqClient.Publish.publish {
+                    queue = queueName
+                    headers = []
+                    body = RabbitMqClient.Publish.Json "{}"
+                    timeout = System.TimeSpan.FromSeconds 5.
+                }
+
+            match publishResult with
+            | Ok () -> ()
+            | Error error -> Assert.Fail (RabbitMqClient.Publish.publishErrorToString error)
+
+            match!
+                unexpectedEvent.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+            with
+            // 406 PRECONDITION_FAILED, unknown delivery tag.
+            | RabbitMqClient.UnexpectedChannelClosed details -> Assert.Equal (406, details.replyCode)
+
+            | other -> Assert.Fail $"Expected UnexpectedChannelClosed, got %A{other}"
+        finally
+            managementApiClient.deleteQueue queueName |> Async.RunSynchronously
+    }

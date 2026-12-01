@@ -180,6 +180,80 @@ let ``Closing the connection while a message handler waits for an RPC reply does
     }
 
 [<Fact>]
+let ``Recovering from a forced close doesn't report an unexpected event`` () =
+    let connectionName = Helpers.uniqueName "forced-close-no-unexpected-event"
+    let queueName = Helpers.uniqueName "forced-close-no-unexpected-event"
+
+    async {
+        try
+            let unexpectedEvents =
+                System.Collections.Concurrent.ConcurrentQueue<RabbitMqClient.UnexpectedEvent> ()
+
+            use! connection =
+                {
+                    Helpers.connectionConfig connectionName with
+                        onUnexpectedEvent = fun event -> async { unexpectedEvents.Enqueue event }
+                }
+                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+
+            let! publishClient = RabbitMqClient.Publish.init "TestPublishClient" connection
+
+            let! _ = RabbitMqClient.RPC.init "TestRpcClient" connection
+
+            let deliveries = ref 0
+
+            let firstDelivery =
+                TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
+
+            let secondDelivery =
+                TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
+
+            do!
+                connection
+                |> consume
+                    queueName
+                    (fun message ->
+                        async {
+                            do! RabbitMqClient.Consumer.ack message
+
+                            if System.Threading.Interlocked.Increment &deliveries.contents = 1 then
+                                firstDelivery.TrySetResult () |> ignore
+
+                            else
+                                secondDelivery.TrySetResult () |> ignore
+                        }
+                    )
+
+            do! publish publishClient queueName
+
+            do!
+                firstDelivery.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+
+            do! managementApiClient.forceCloseConnection connectionName
+
+            let rec waitUntilIsOpen (isOpen: bool) (attemptsLeft: int) : Async<unit> =
+                async {
+                    if RabbitMqClient.Connection.isOpen connection <> isOpen && attemptsLeft > 0 then
+                        do! Async.Sleep 50
+                        return! waitUntilIsOpen isOpen (attemptsLeft - 1)
+                }
+
+            do! waitUntilIsOpen false 400
+            do! waitUntilIsOpen true 400
+
+            do! publish publishClient queueName
+
+            do!
+                secondDelivery.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+
+            Assert.Empty unexpectedEvents
+        finally
+            managementApiClient.deleteQueue queueName |> Async.RunSynchronously
+    }
+
+[<Fact>]
 let ``Nack is skipped while the connection is closed and nacks again after recovery`` () =
     let connectionName = Helpers.uniqueName "recovery"
     let queueName = Helpers.uniqueName "recovery"
