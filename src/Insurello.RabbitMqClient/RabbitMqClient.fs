@@ -18,14 +18,14 @@ type Connection =
                     string model.connection.Endpoint
                 )
 
-                model.connection.AbortAsync model.closeTimeout
+                // RabbitMQ.Client clamps an abort timeout to between 5 and 10 seconds.
+                model.connection.AbortAsync (System.TimeSpan.FromSeconds 10.)
                 |> Async.AwaitTask
                 |> Async.RunSynchronously
 
 and private ConnectionModel = {
     logger: ILogger
     connection: IConnection
-    closeTimeout: System.TimeSpan
     onUnexpectedEvent: string -> string -> UnexpectedEvent -> Task<unit>
 }
 
@@ -80,8 +80,6 @@ module Connection =
         /// </list>
         /// </remarks>
         recoveryInterval: System.TimeSpan
-
-        closeTimeout: System.TimeSpan
 
         onUnexpectedEvent: UnexpectedEvent -> Async<unit>
     }
@@ -253,7 +251,6 @@ module Connection =
                     Connection {
                         logger = logger
                         connection = connection
-                        closeTimeout = config.closeTimeout
                         onUnexpectedEvent = onUnexpectedEventAsTask
                     }
 
