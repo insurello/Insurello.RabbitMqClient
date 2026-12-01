@@ -299,8 +299,12 @@ module Consumer =
         routingKey: string
         messageId: string
         replyTo: string
+        headers: MessageHeaders
         body: string
     }
+
+    /// Header values are as decoded by RabbitMQ.Client, e.g. strings are `byte[]`, tables are `IDictionary<string, obj>` and arrays are `IList`.
+    and MessageHeaders = System.Collections.Generic.IReadOnlyDictionary<string, obj>
 
     type ReplyMessage = {
         headers: List<string * string>
@@ -477,6 +481,11 @@ module Consumer =
                                             routingKey = eventArgs.RoutingKey
                                             messageId = eventArgs.BasicProperties.MessageId
                                             replyTo = eventArgs.BasicProperties.ReplyTo
+                                            // Unlike the body, RabbitMQ.Client parses the headers into new objects, so no copy is needed.
+                                            headers =
+                                                match eventArgs.BasicProperties.Headers with
+                                                | null -> System.Collections.ObjectModel.ReadOnlyDictionary.Empty
+                                                | headers -> System.Collections.ObjectModel.ReadOnlyDictionary headers
                                             // Ensure the message body is copied.
                                             body = System.Text.Encoding.UTF8.GetString eventArgs.Body.Span
                                         },
@@ -750,6 +759,9 @@ module Consumer =
     let messageBody (ReceivedMessage (message, _): ReceivedMessage) : string = message.body
 
     let messageRoutingKey (ReceivedMessage (message, _): ReceivedMessage) : string = message.routingKey
+
+    /// Empty when the message has no headers.
+    let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : MessageHeaders = message.headers
 
     let reply
         (replyMessage: ReplyMessage)

@@ -1,0 +1,65 @@
+module Insurello.RabbitMqClient.Tests.ConsumerTest
+
+open Insurello.RabbitMqClient
+open System.Threading.Tasks
+open Xunit
+
+let private managementApiClient =
+    ManagementApiClient.init Helpers.managementPort Helpers.nodeEndpoints
+
+[<Fact>]
+let ``Received message headers are readable after the message handler returns`` () =
+    let queueName = Helpers.uniqueName "consumer-headers"
+
+    async {
+        try
+            use! connection =
+                Helpers.connectionConfig (Helpers.uniqueName "consumer-headers")
+                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+
+            let messageReceived =
+                TaskCompletionSource<RabbitMqClient.Consumer.ReceivedMessage>
+                    TaskCreationOptions.RunContinuationsAsynchronously
+
+            let! _ =
+                connection
+                |> RabbitMqClient.Consumer.init {
+                    queueName = queueName
+                    bindings = []
+                    messageTimeToLive = None
+                    prefetchCount = 1us
+                    queueType = RabbitMqClient.Consumer.Quorum
+                    onMessageReceived =
+                        fun message ->
+                            async {
+                                do! RabbitMqClient.Consumer.ack message
+                                messageReceived.TrySetResult message |> ignore
+                            }
+                }
+
+            let! publishClient = RabbitMqClient.Publish.init "TestPublishClient" connection
+
+            let! publishResult =
+                publishClient
+                |> RabbitMqClient.Publish.publish {
+                    queue = queueName
+                    headers = [ "some-header", "some value" ]
+                    body = RabbitMqClient.Publish.Json "{}"
+                    timeout = System.TimeSpan.FromSeconds 5.
+                }
+
+            match publishResult with
+            | Ok () -> ()
+            | Error error -> Assert.Fail (RabbitMqClient.Publish.publishErrorToString error)
+
+            let! message =
+                messageReceived.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+
+            match (RabbitMqClient.Consumer.messageHeaders message).TryGetValue "some-header" with
+            | true, (:? (byte[]) as bytes) -> Assert.Equal ("some value", System.Text.Encoding.UTF8.GetString bytes)
+
+            | _, other -> Assert.Fail $"Expected some-header as bytes, got %A{other}"
+        finally
+            managementApiClient.deleteQueue queueName |> Async.RunSynchronously
+    }

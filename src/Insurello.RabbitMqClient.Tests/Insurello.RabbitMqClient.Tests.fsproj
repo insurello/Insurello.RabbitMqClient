@@ -33,6 +33,7 @@
     <!-- Tests -->
     <ItemGroup>
         <Compile Include="ConnectionClosedTest.fs" />
+        <Compile Include="ConsumerTest.fs" />
     </ItemGroup>
 
     <!-- Dependencies -->
