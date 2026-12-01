@@ -29,7 +29,6 @@ let connectionConfig (connectionName: string) : RabbitMqClient.Connection.Config
     connectionTimeout = System.TimeSpan.FromSeconds 10.
     heartbeat = System.TimeSpan.FromSeconds 15.
     recoveryInterval = System.TimeSpan.FromSeconds 1.
-    closeTimeout = System.TimeSpan.FromSeconds 10.
     onUnexpectedEvent = fun _ -> async.Return ()
 }
 

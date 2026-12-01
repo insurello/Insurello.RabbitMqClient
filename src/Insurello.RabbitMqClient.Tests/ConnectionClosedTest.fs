@@ -1,6 +1,7 @@
 module Insurello.RabbitMqClient.Tests.ConnectionClosedTest
 
 open Insurello.RabbitMqClient
+open Microsoft.Extensions.Logging
 open System.Threading.Tasks
 open Xunit
 
@@ -177,6 +178,84 @@ let ``Closing the connection while a message handler waits for an RPC reply does
         finally
             managementApiClient.deleteQueue queueName |> Async.RunSynchronously
             managementApiClient.deleteQueue requestQueueName |> Async.RunSynchronously
+    }
+
+[<Fact>]
+let ``Recovering from a forced close doesn't report an unexpected event`` () =
+    let connectionName = Helpers.uniqueName "forced-close-no-unexpected-event"
+    let queueName = Helpers.uniqueName "forced-close-no-unexpected-event"
+
+    async {
+        try
+            let unexpectedEvents =
+                System.Collections.Concurrent.ConcurrentQueue<RabbitMqClient.UnexpectedEvent> ()
+
+            let logger = CapturingLogger.CapturingLogger ()
+
+            use! connection =
+                {
+                    Helpers.connectionConfig connectionName with
+                        onUnexpectedEvent = fun event -> async { unexpectedEvents.Enqueue event }
+                }
+                |> RabbitMqClient.Connection.init logger
+
+            let! publishClient = RabbitMqClient.Publish.init "TestPublishClient" connection
+
+            let! _ = RabbitMqClient.RPC.init "TestRpcClient" connection
+
+            let deliveries = ref 0
+
+            let firstDelivery =
+                TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
+
+            let secondDelivery =
+                TaskCompletionSource<unit> TaskCreationOptions.RunContinuationsAsynchronously
+
+            do!
+                connection
+                |> consume
+                    queueName
+                    (fun message ->
+                        async {
+                            do! RabbitMqClient.Consumer.ack message
+
+                            if System.Threading.Interlocked.Increment &deliveries.contents = 1 then
+                                firstDelivery.TrySetResult () |> ignore
+
+                            else
+                                secondDelivery.TrySetResult () |> ignore
+                        }
+                    )
+
+            do! publish publishClient queueName
+
+            do!
+                firstDelivery.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+
+            do! managementApiClient.forceCloseConnection connectionName
+
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Warning "Will try to automatically recover"
+
+            // Logged once every channel has recovered.
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Information "Connection recovery succeeded"
+
+            do! publish publishClient queueName
+
+            do!
+                secondDelivery.Task.WaitAsync (System.TimeSpan.FromSeconds 10.)
+                |> Async.AwaitTask
+
+            // The replaced channels' consumer dispatchers can report a shutdown after the recovered channel has delivered.
+            do! Async.Sleep 1000
+
+            Assert.Empty unexpectedEvents
+        finally
+            managementApiClient.deleteQueue queueName |> Async.RunSynchronously
     }
 
 [<Fact>]
@@ -396,9 +475,13 @@ let ``A delayed nack logs a warning when the connection closes during the delay`
 
             do! managementApiClient.forceCloseConnection connectionName
 
-            do! logger |> CapturingLogger.waitForWarning "Skipped delayed nacking of message"
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Warning "Skipped delayed nacking of message"
 
-            do! logger |> CapturingLogger.waitForWarning "because the connection is closed"
+            do!
+                logger
+                |> CapturingLogger.waitForLog LogLevel.Warning "because the connection is closed"
         finally
             managementApiClient.deleteQueue queueName |> Async.RunSynchronously
     }
