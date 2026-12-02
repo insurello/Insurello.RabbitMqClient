@@ -931,17 +931,12 @@ module RPC =
         headers: List<string * string>
         body: RequestBody
         timeout: System.TimeSpan
-        decode: ResponseMessage -> Result<'response, string>
+        decode: ResponseHeaders -> byte[] -> Result<'response, string>
     }
 
     and RequestBody = Json of string
 
-    and ResponseMessage = private ResponseMessage of ResponseMessageData
-
-    and private ResponseMessageData = {
-        body: byte[]
-        headers: System.Collections.Generic.IDictionary<string, obj>
-    }
+    and ResponseHeaders = private ResponseHeaders of System.Collections.Generic.IDictionary<string, obj>
 
     type RequestError =
         | RequestTimedOut of RequestTimedOutError
@@ -1208,14 +1203,7 @@ module RPC =
                     // Wait until response received, timed out or the channel was shut down.
                     match! requestCompletionSource.Task with
                     | Replied (basicProperties, body) ->
-                        match
-                            message.decode (
-                                ResponseMessage {
-                                    body = body
-                                    headers = basicProperties.Headers
-                                }
-                            )
-                        with
+                        match message.decode (ResponseHeaders basicProperties.Headers) body with
                         | Ok response -> return Ok response
 
                         | Error reason ->
@@ -1280,16 +1268,14 @@ module RPC =
         }
         |> Async.AwaitTask
 
-    let responseBody (ResponseMessage response: ResponseMessage) : byte[] = response.body
-
-    let responseHeaders (ResponseMessage response: ResponseMessage) : Map<string, HeaderValue> =
-        toHeaders response.headers
+    let responseHeaders (ResponseHeaders headers: ResponseHeaders) : Map<string, HeaderValue> = toHeaders headers
 
     let decodeUtf8Body
         (decode: string -> Result<'response, string>)
-        (ResponseMessage response: ResponseMessage)
+        (_: ResponseHeaders)
+        (body: byte[])
         : Result<'response, string> =
-        response.body |> System.Text.Encoding.UTF8.GetString |> decode
+        body |> System.Text.Encoding.UTF8.GetString |> decode
 
     let requestErrorToString: RequestError -> string =
         function

@@ -131,7 +131,8 @@ let ``Request decoder can read the reply headers`` () =
                     headers = []
                     body = RabbitMqClient.RPC.Json "{}"
                     timeout = System.TimeSpan.FromSeconds 10.
-                    decode = RabbitMqClient.RPC.responseHeaders >> Map.tryFind "x-error" >> Ok
+                    decode =
+                        fun headers _ -> headers |> RabbitMqClient.RPC.responseHeaders |> Map.tryFind "x-error" |> Ok
                 }
 
             Assert.Equal (Ok (Some (RabbitMqClient.HeaderValue.String "Not found")), result)
