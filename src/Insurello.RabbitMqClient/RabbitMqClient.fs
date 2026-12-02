@@ -95,8 +95,8 @@ let rec private toHeaderValue: obj -> HeaderValue =
     // RabbitMQ.Client only decodes to the types above.
     | other -> HeaderValue.String (string other)
 
-let private toHeaders (headers: System.Collections.Generic.IDictionary<string, obj>) : Map<string, HeaderValue> =
-    match headers with
+let private toHeaders: System.Collections.Generic.IDictionary<string, obj> -> Map<string, HeaderValue> =
+    function
     | null -> Map.empty
 
     | headers ->
