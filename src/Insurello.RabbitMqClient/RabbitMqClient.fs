@@ -49,6 +49,61 @@ and UnexpectedConsumerUnregistered = {
 type InitException internal (message: string, cause: exn) =
     inherit System.Exception(message, cause)
 
+[<RequireQualifiedAccess>]
+type HeaderValue =
+    /// AMQP doesn't specify an encoding, decoded as UTF-8.
+    | String of string
+    | Bytes of byte[]
+    | Integer of int64
+    | Float of double
+    | Decimal of decimal
+    | Bool of bool
+    /// Kind is `Utc`.
+    | Timestamp of System.DateTime
+    | List of List<HeaderValue>
+    | Map of Map<string, HeaderValue>
+    | Null
+
+let rec private toHeaderValue: obj -> HeaderValue =
+    function
+    | null -> HeaderValue.Null
+    | :? (byte[]) as bytes -> HeaderValue.String (System.Text.Encoding.UTF8.GetString bytes)
+    | :? BinaryTableValue as binary -> HeaderValue.Bytes binary.Bytes
+    | :? sbyte as value -> HeaderValue.Integer (int64 value)
+    | :? byte as value -> HeaderValue.Integer (int64 value)
+    | :? int16 as value -> HeaderValue.Integer (int64 value)
+    | :? uint16 as value -> HeaderValue.Integer (int64 value)
+    | :? int32 as value -> HeaderValue.Integer (int64 value)
+    | :? uint32 as value -> HeaderValue.Integer (int64 value)
+    | :? int64 as value -> HeaderValue.Integer value
+    | :? float32 as value -> HeaderValue.Float (float value)
+    | :? float as value -> HeaderValue.Float value
+    | :? decimal as value -> HeaderValue.Decimal value
+    | :? bool as value -> HeaderValue.Bool value
+    | :? AmqpTimestamp as timestamp ->
+        HeaderValue.Timestamp (System.DateTimeOffset.FromUnixTimeSeconds(timestamp.UnixTime).UtcDateTime)
+
+    | :? System.Collections.Generic.IDictionary<string, obj> as map ->
+        map
+        |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
+        |> Map.ofSeq
+        |> HeaderValue.Map
+
+    | :? System.Collections.IList as list ->
+        list |> Seq.cast<obj> |> Seq.map toHeaderValue |> List.ofSeq |> HeaderValue.List
+
+    // RabbitMQ.Client only decodes to the types above.
+    | other -> HeaderValue.String (string other)
+
+let private toHeaders (headers: System.Collections.Generic.IDictionary<string, obj>) : Map<string, HeaderValue> =
+    match headers with
+    | null -> Map.empty
+
+    | headers ->
+        headers
+        |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
+        |> Map.ofSeq
+
 module Connection =
 
     type Config = {
@@ -299,20 +354,6 @@ module Consumer =
         headers: System.Collections.Generic.IDictionary<string, obj>
         body: string
     }
-
-    and [<RequireQualifiedAccess>] HeaderValue =
-        /// AMQP doesn't specify an encoding, decoded as UTF-8.
-        | String of string
-        | Bytes of byte[]
-        | Integer of int64
-        | Float of double
-        | Decimal of decimal
-        | Bool of bool
-        /// Kind is `Utc`.
-        | Timestamp of System.DateTime
-        | List of List<HeaderValue>
-        | Map of Map<string, HeaderValue>
-        | Null
 
     type ReplyMessage = {
         headers: List<string * string>
@@ -765,45 +806,8 @@ module Consumer =
 
     let messageRoutingKey (ReceivedMessage (message, _): ReceivedMessage) : string = message.routingKey
 
-    let rec private toHeaderValue: obj -> HeaderValue =
-        function
-        | null -> HeaderValue.Null
-        | :? (byte[]) as bytes -> HeaderValue.String (System.Text.Encoding.UTF8.GetString bytes)
-        | :? BinaryTableValue as binary -> HeaderValue.Bytes binary.Bytes
-        | :? sbyte as value -> HeaderValue.Integer (int64 value)
-        | :? byte as value -> HeaderValue.Integer (int64 value)
-        | :? int16 as value -> HeaderValue.Integer (int64 value)
-        | :? uint16 as value -> HeaderValue.Integer (int64 value)
-        | :? int32 as value -> HeaderValue.Integer (int64 value)
-        | :? uint32 as value -> HeaderValue.Integer (int64 value)
-        | :? int64 as value -> HeaderValue.Integer value
-        | :? float32 as value -> HeaderValue.Float (float value)
-        | :? float as value -> HeaderValue.Float value
-        | :? decimal as value -> HeaderValue.Decimal value
-        | :? bool as value -> HeaderValue.Bool value
-        | :? AmqpTimestamp as timestamp ->
-            HeaderValue.Timestamp (System.DateTimeOffset.FromUnixTimeSeconds(timestamp.UnixTime).UtcDateTime)
-
-        | :? System.Collections.Generic.IDictionary<string, obj> as map ->
-            map
-            |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
-            |> Map.ofSeq
-            |> HeaderValue.Map
-
-        | :? System.Collections.IList as list ->
-            list |> Seq.cast<obj> |> Seq.map toHeaderValue |> List.ofSeq |> HeaderValue.List
-
-        // RabbitMQ.Client only decodes to the types above.
-        | other -> HeaderValue.String (string other)
-
     let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : Map<string, HeaderValue> =
-        match message.headers with
-        | null -> Map.empty
-
-        | headers ->
-            headers
-            |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
-            |> Map.ofSeq
+        toHeaders message.headers
 
     let reply
         (replyMessage: ReplyMessage)
@@ -927,17 +931,17 @@ module RPC =
         headers: List<string * string>
         body: RequestBody
         timeout: System.TimeSpan
-        decode: RawResponseMessage -> Result<'response, string>
+        decode: ResponseMessage -> Result<'response, string>
     }
 
     and RequestBody = Json of string
 
-    and RawResponseMessage = {
-        body: byte[]
-        headers: ResponseHeaders
-    }
+    and ResponseMessage = private ResponseMessage of ResponseMessageData
 
-    and ResponseHeaders = System.Collections.Generic.IDictionary<string, obj>
+    and private ResponseMessageData = {
+        body: byte[]
+        headers: System.Collections.Generic.IDictionary<string, obj>
+    }
 
     type RequestError =
         | RequestTimedOut of RequestTimedOutError
@@ -1205,10 +1209,12 @@ module RPC =
                     match! requestCompletionSource.Task with
                     | Replied (basicProperties, body) ->
                         match
-                            message.decode {
-                                body = body
-                                headers = basicProperties.Headers
-                            }
+                            message.decode (
+                                ResponseMessage {
+                                    body = body
+                                    headers = basicProperties.Headers
+                                }
+                            )
                         with
                         | Ok response -> return Ok response
 
@@ -1274,21 +1280,16 @@ module RPC =
         }
         |> Async.AwaitTask
 
+    let responseBody (ResponseMessage response: ResponseMessage) : byte[] = response.body
+
+    let responseHeaders (ResponseMessage response: ResponseMessage) : Map<string, HeaderValue> =
+        toHeaders response.headers
+
     let decodeUtf8Body
         (decode: string -> Result<'response, string>)
-        (response: RawResponseMessage)
+        (ResponseMessage response: ResponseMessage)
         : Result<'response, string> =
         response.body |> System.Text.Encoding.UTF8.GetString |> decode
-
-    let responseHeaderAsString (key: string) (headers: ResponseHeaders) : Option<string> =
-        match headers.TryGetValue key with
-        | true, objectValue ->
-            match objectValue with
-            | :? array<byte> as bytes -> Some (System.Text.Encoding.UTF8.GetString bytes)
-
-            | _ -> None
-
-        | _ -> None
 
     let requestErrorToString: RequestError -> string =
         function

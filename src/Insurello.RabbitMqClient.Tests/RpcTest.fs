@@ -8,7 +8,7 @@ let private managementApiClient =
 
 let private startResponder
     (requestQueueName: string)
-    (replyBody: string)
+    (replyMessage: RabbitMqClient.Consumer.ReplyMessage)
     (connection: RabbitMqClient.Connection)
     : Async<unit> =
     connection
@@ -21,12 +21,7 @@ let private startResponder
         onMessageReceived =
             fun message ->
                 async {
-                    let! _ =
-                        message
-                        |> RabbitMqClient.Consumer.reply {
-                            headers = []
-                            body = RabbitMqClient.Consumer.Json replyBody
-                        }
+                    let! _ = message |> RabbitMqClient.Consumer.reply replyMessage
 
                     do! RabbitMqClient.Consumer.ack message
                 }
@@ -43,7 +38,12 @@ let ``Request returns the decoded reply`` () =
                 Helpers.connectionConfig (Helpers.uniqueName "rpc-decoded-reply")
                 |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
 
-            do! connection |> startResponder requestQueueName """{"answer":42}"""
+            do!
+                connection
+                |> startResponder requestQueueName {
+                    headers = []
+                    body = RabbitMqClient.Consumer.Json """{"answer":42}"""
+                }
 
             let! rpcClient = RabbitMqClient.RPC.init "TestRpcClient" connection
 
@@ -72,7 +72,12 @@ let ``Request fails with ResponseDecodeFailed when the reply can't be decoded`` 
                 Helpers.connectionConfig (Helpers.uniqueName "rpc-undecodable-reply")
                 |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
 
-            do! connection |> startResponder requestQueueName "not json"
+            do!
+                connection
+                |> startResponder requestQueueName {
+                    headers = []
+                    body = RabbitMqClient.Consumer.Json "not json"
+                }
 
             let! rpcClient = RabbitMqClient.RPC.init "TestRpcClient" connection
 
@@ -96,6 +101,40 @@ let ``Request fails with ResponseDecodeFailed when the reply can't be decoded`` 
                 ),
                 result
             )
+        finally
+            managementApiClient.deleteQueue requestQueueName |> Async.RunSynchronously
+    }
+
+[<Fact>]
+let ``Request decoder can read the reply headers`` () =
+    let requestQueueName = Helpers.uniqueName "rpc-reply-headers-requests"
+
+    async {
+        try
+            use! connection =
+                Helpers.connectionConfig (Helpers.uniqueName "rpc-reply-headers")
+                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+
+            do!
+                connection
+                |> startResponder requestQueueName {
+                    headers = [ "x-error", "Not found" ]
+                    body = RabbitMqClient.Consumer.Json "{}"
+                }
+
+            let! rpcClient = RabbitMqClient.RPC.init "TestRpcClient" connection
+
+            let! result =
+                rpcClient
+                |> RabbitMqClient.RPC.request {
+                    queue = requestQueueName
+                    headers = []
+                    body = RabbitMqClient.RPC.Json "{}"
+                    timeout = System.TimeSpan.FromSeconds 10.
+                    decode = RabbitMqClient.RPC.responseHeaders >> Map.tryFind "x-error" >> Ok
+                }
+
+            Assert.Equal (Ok (Some (RabbitMqClient.HeaderValue.String "Not found")), result)
         finally
             managementApiClient.deleteQueue requestQueueName |> Async.RunSynchronously
     }
