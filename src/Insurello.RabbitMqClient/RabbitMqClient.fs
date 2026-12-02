@@ -922,30 +922,27 @@ module RPC =
     open System.Collections.Concurrent
     open System.Threading
 
-    type RequestMessage = {
+    type RequestMessage<'response> = {
         queue: string
         headers: List<string * string>
         body: RequestBody
         timeout: System.TimeSpan
+        decode: RawResponseMessage -> Result<'response, string>
     }
 
     and RequestBody = Json of string
 
-    type ResponseHeaders = System.Collections.Generic.IDictionary<string, obj>
-
-    type RawResponseMessage = {
+    and RawResponseMessage = {
         body: byte[]
         headers: ResponseHeaders
     }
 
-    type ResponseMessage = {
-        body: string
-        headers: ResponseHeaders
-    }
+    and ResponseHeaders = System.Collections.Generic.IDictionary<string, obj>
 
     type RequestError =
         | RequestTimedOut of RequestTimedOutError
         | ConnectionInRecoveryMode of ConnectionInRecoveryModeError
+        | ResponseDecodeFailed of ResponseDecodeFailedError
         | UnexpectedError of UnexpectedError
 
     and RequestTimedOutError = {
@@ -958,6 +955,12 @@ module RPC =
         clientName: string
         replyCode: int
         replyText: string
+    }
+
+    and ResponseDecodeFailedError = {
+        clientName: string
+        toQueue: string
+        reason: string
     }
 
     and UnexpectedError = {
@@ -1146,133 +1149,136 @@ module RPC =
                 return Error exn
         }
 
-    let private requestRawInternal<'response>
-        (mapResponse: IReadOnlyBasicProperties -> byte[] -> 'response)
-        (Client model: Client)
-        : RequestMessage -> Async<Result<'response, RequestError>> =
-        fun message ->
-            task {
-                let messageId = System.Guid.NewGuid().ToString ()
+    let request (message: RequestMessage<'response>) (Client model: Client) : Async<Result<'response, RequestError>> =
+        task {
+            let messageId = System.Guid.NewGuid().ToString ()
 
-                let requestCompletionSource =
-                    TaskCompletionSource<_> TaskCreationOptions.RunContinuationsAsynchronously
+            let requestCompletionSource =
+                TaskCompletionSource<_> TaskCreationOptions.RunContinuationsAsynchronously
 
-                use requestTimeoutCancellationTokenSource =
-                    new CancellationTokenSource (message.timeout)
+            use requestTimeoutCancellationTokenSource =
+                new CancellationTokenSource (message.timeout)
 
-                // On received reply we will return from this function and `Dispose` will be called.
-                // `Dispose` will cancel the call to the callback.
-                use _cancellationRegistration =
-                    requestTimeoutCancellationTokenSource.Token.Register (
-                        callback =
-                            fun () ->
-                                // Ensure the pending request is removed to prevent memory leaks.
-                                model.pendingRequests.TryRemove messageId |> ignore
+            // On received reply we will return from this function and `Dispose` will be called.
+            // `Dispose` will cancel the call to the callback.
+            use _cancellationRegistration =
+                requestTimeoutCancellationTokenSource.Token.Register (
+                    callback =
+                        fun () ->
+                            // Ensure the pending request is removed to prevent memory leaks.
+                            model.pendingRequests.TryRemove messageId |> ignore
 
-                                // Try set timed out response.
-                                requestCompletionSource.TrySetResult TimedOut |> ignore
-                        , useSynchronizationContext = false
-                    )
+                            // Try set timed out response.
+                            requestCompletionSource.TrySetResult TimedOut |> ignore
+                    , useSynchronizationContext = false
+                )
 
-                try
-                    if model.pendingRequests.TryAdd (messageId, requestCompletionSource) then
-                        let contentType, requestBody =
-                            match message.body with
-                            | Json json -> "application/json", System.Text.Encoding.UTF8.GetBytes json
+            try
+                if model.pendingRequests.TryAdd (messageId, requestCompletionSource) then
+                    let contentType, requestBody =
+                        match message.body with
+                        | Json json -> "application/json", System.Text.Encoding.UTF8.GetBytes json
 
-                        let requestHeaders =
-                            message.headers
-                            |> Seq.map System.Collections.Generic.KeyValuePair<string, obj>
-                            |> System.Collections.Generic.Dictionary
+                    let requestHeaders =
+                        message.headers
+                        |> Seq.map System.Collections.Generic.KeyValuePair<string, obj>
+                        |> System.Collections.Generic.Dictionary
 
-                        do!
-                            model.consumer.Channel.BasicPublishAsync (
-                                exchange = "",
-                                routingKey = message.queue,
-                                // We don't care if the request message got routed or not as we're using timeout.
-                                mandatory = false,
-                                basicProperties =
-                                    BasicProperties (
-                                        ContentType = contentType,
-                                        Persistent = false,
-                                        MessageId = messageId,
-                                        ReplyTo = queueDirectReplyTo,
-                                        Headers = requestHeaders
-                                    ),
-                                body = requestBody
-                            )
+                    do!
+                        model.consumer.Channel.BasicPublishAsync (
+                            exchange = "",
+                            routingKey = message.queue,
+                            // We don't care if the request message got routed or not as we're using timeout.
+                            mandatory = false,
+                            basicProperties =
+                                BasicProperties (
+                                    ContentType = contentType,
+                                    Persistent = false,
+                                    MessageId = messageId,
+                                    ReplyTo = queueDirectReplyTo,
+                                    Headers = requestHeaders
+                                ),
+                            body = requestBody
+                        )
 
-                        // Wait until response received, timed out or the channel was shut down.
-                        match! requestCompletionSource.Task with
-                        | Replied (basicProperties, body) -> return Ok (mapResponse basicProperties body)
+                    // Wait until response received, timed out or the channel was shut down.
+                    match! requestCompletionSource.Task with
+                    | Replied (basicProperties, body) ->
+                        match
+                            message.decode {
+                                body = body
+                                headers = basicProperties.Headers
+                            }
+                        with
+                        | Ok response -> return Ok response
 
-                        | TimedOut ->
+                        | Error reason ->
                             return
                                 Error (
-                                    RequestTimedOut {
+                                    ResponseDecodeFailed {
                                         clientName = model.clientName
                                         toQueue = message.queue
-                                        withTimeout = message.timeout
+                                        reason = reason
                                     }
                                 )
 
-                        | ChannelShutdown (replyCode, replyText) ->
-                            return
-                                Error (
-                                    ConnectionInRecoveryMode {
-                                        clientName = model.clientName
-                                        replyCode = replyCode
-                                        replyText = replyText
-                                    }
-                                )
-
-                    else
+                    | TimedOut ->
                         return
-                            failwith
-                                $"%s{model.clientName}: Message id %s{messageId} already added to pending requests. This shouldn't happen as the message id is a generated UUID and thus should be unique"
+                            Error (
+                                RequestTimedOut {
+                                    clientName = model.clientName
+                                    toQueue = message.queue
+                                    withTimeout = message.timeout
+                                }
+                            )
 
-                with
-                | :? Exceptions.AlreadyClosedException as exn ->
-                    // `AlreadyClosedException` is thrown when the connection is closed.
-                    // As we enforce connection recovery we can assume the connection is in
-                    // recovery mode when this happens.
+                    | ChannelShutdown (replyCode, replyText) ->
+                        return
+                            Error (
+                                ConnectionInRecoveryMode {
+                                    clientName = model.clientName
+                                    replyCode = replyCode
+                                    replyText = replyText
+                                }
+                            )
+
+                else
                     return
-                        Error (
-                            ConnectionInRecoveryMode {
-                                clientName = model.clientName
-                                replyCode = int exn.ShutdownReason.ReplyCode
-                                replyText = exn.ShutdownReason.ReplyText
-                            }
-                        )
+                        failwith
+                            $"%s{model.clientName}: Message id %s{messageId} already added to pending requests. This shouldn't happen as the message id is a generated UUID and thus should be unique"
 
-                | exn ->
-                    // Interpret all other exceptions as `UnexpectedError`.
-                    return
-                        Error (
-                            UnexpectedError {
-                                clientName = model.clientName
-                                thrownException = exn
-                            }
-                        )
+            with
+            | :? Exceptions.AlreadyClosedException as exn ->
+                // `AlreadyClosedException` is thrown when the connection is closed.
+                // As we enforce connection recovery we can assume the connection is in
+                // recovery mode when this happens.
+                return
+                    Error (
+                        ConnectionInRecoveryMode {
+                            clientName = model.clientName
+                            replyCode = int exn.ShutdownReason.ReplyCode
+                            replyText = exn.ShutdownReason.ReplyText
+                        }
+                    )
 
-            }
-            |> Async.AwaitTask
+            | exn ->
+                // Interpret all other exceptions as `UnexpectedError`.
+                return
+                    Error (
+                        UnexpectedError {
+                            clientName = model.clientName
+                            thrownException = exn
+                        }
+                    )
 
-    let private toRawResponseMessage (basicProperties: IReadOnlyBasicProperties) (body: byte[]) : RawResponseMessage = {
-        headers = basicProperties.Headers
-        body = body
-    }
+        }
+        |> Async.AwaitTask
 
-    let private toResponseMessage (basicProperties: IReadOnlyBasicProperties) (body: byte[]) : ResponseMessage = {
-        headers = basicProperties.Headers
-        body = System.Text.Encoding.UTF8.GetString body
-    }
-
-    let requestRaw (message: RequestMessage) (client: Client) : Async<Result<RawResponseMessage, RequestError>> =
-        message |> requestRawInternal toRawResponseMessage client
-
-    let request (message: RequestMessage) (client: Client) : Async<Result<ResponseMessage, RequestError>> =
-        message |> requestRawInternal toResponseMessage client
+    let decodeUtf8Body
+        (decode: string -> Result<'response, string>)
+        (response: RawResponseMessage)
+        : Result<'response, string> =
+        response.body |> System.Text.Encoding.UTF8.GetString |> decode
 
     let responseHeaderAsString (key: string) (headers: ResponseHeaders) : Option<string> =
         match headers.TryGetValue key with
@@ -1291,6 +1297,9 @@ module RPC =
 
         | ConnectionInRecoveryMode details ->
             $"%s{details.clientName}: Connection in recovery mode. %d{details.replyCode} - %s{details.replyText}"
+
+        | ResponseDecodeFailed details ->
+            $"%s{details.clientName}: Failed to decode the response from queue %s{details.toQueue}: %s{details.reason}"
 
         | UnexpectedError details ->
             $"%s{details.clientName}: Unexpected exception. Details: %s{details.thrownException.ToString ()}"

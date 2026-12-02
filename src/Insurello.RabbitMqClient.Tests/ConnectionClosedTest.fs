@@ -5,7 +5,7 @@ open Microsoft.Extensions.Logging
 open System.Threading.Tasks
 open Xunit
 
-type private RequestResult = Result<RabbitMqClient.RPC.ResponseMessage, RabbitMqClient.RPC.RequestError>
+type private RequestResult = Result<RabbitMqClient.RPC.RawResponseMessage, RabbitMqClient.RPC.RequestError>
 
 let private managementApiClient =
     ManagementApiClient.init Helpers.managementPort Helpers.nodeEndpoints
@@ -87,6 +87,7 @@ let private requestWithoutReply
         headers = []
         body = RabbitMqClient.RPC.Json "{}"
         timeout = System.TimeSpan.FromSeconds 30.
+        decode = Ok
     }
 
 [<Fact>]
