@@ -54,7 +54,7 @@ let ``Request returns the decoded reply`` () =
                     headers = []
                     body = RabbitMqClient.RPC.Json "{}"
                     timeout = System.TimeSpan.FromSeconds 10.
-                    decode = RabbitMqClient.RPC.decodeUtf8Body (fun body -> Ok $"decoded %s{body}")
+                    decodeResponse = RabbitMqClient.RPC.decodeUtf8Body (fun body -> Ok $"decoded %s{body}")
                 }
 
             Assert.Equal (Ok """decoded {"answer":42}""", result)
@@ -88,7 +88,7 @@ let ``Request fails with ResponseDecodeFailed when the reply can't be decoded`` 
                     headers = []
                     body = RabbitMqClient.RPC.Json "{}"
                     timeout = System.TimeSpan.FromSeconds 10.
-                    decode = RabbitMqClient.RPC.decodeUtf8Body (fun body -> Error $"Invalid JSON: %s{body}")
+                    decodeResponse = RabbitMqClient.RPC.decodeUtf8Body (fun body -> Error $"Invalid JSON: %s{body}")
                 }
 
             Assert.Equal (
@@ -131,8 +131,8 @@ let ``Request decoder can read the reply headers`` () =
                     headers = []
                     body = RabbitMqClient.RPC.Json "{}"
                     timeout = System.TimeSpan.FromSeconds 10.
-                    decode =
-                        fun headers _ -> headers |> RabbitMqClient.RPC.responseHeaders |> Map.tryFind "x-error" |> Ok
+                    decodeResponse =
+                        RabbitMqClient.RPC.decodeWithHeaders (fun headers _ -> Ok (Map.tryFind "x-error" headers))
                 }
 
             Assert.Equal (Ok (Some (RabbitMqClient.HeaderValue.String "Not found")), result)

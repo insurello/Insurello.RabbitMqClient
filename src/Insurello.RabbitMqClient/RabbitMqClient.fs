@@ -932,7 +932,8 @@ module RPC =
         headers: List<string * string>
         body: RequestBody
         timeout: System.TimeSpan
-        decode: ResponseHeaders -> byte[] -> Result<'response, string>
+        /// An `Error` becomes `ResponseDecodeFailed`. An error that the server reports, e.g. in a header, belongs in `'response`.
+        decodeResponse: ResponseHeaders -> byte[] -> Result<'response, string>
     }
 
     and RequestBody = Json of string
@@ -1206,7 +1207,7 @@ module RPC =
                     // Wait until response received, timed out or the channel was shut down.
                     match! requestCompletionSource.Task with
                     | Replied (basicProperties, body) ->
-                        match message.decode (ResponseHeaders basicProperties.Headers) body with
+                        match message.decodeResponse (ResponseHeaders basicProperties.Headers) body with
                         | Ok response -> return Ok response
 
                         | Error reason ->
@@ -1274,15 +1275,21 @@ module RPC =
         }
         |> Async.AwaitTask
 
-    let responseHeaders (ResponseHeaders headers: ResponseHeaders) : Map<string, HeaderValue> = toHeaderValues headers
-
-    /// A `decode` for text responses such as JSON: decodes the body as a UTF-8 string and ignores the headers.
+    /// A `decodeResponse` for text responses such as JSON: decodes the body as a UTF-8 string and ignores the headers.
     let decodeUtf8Body
         (decode: string -> Result<'response, string>)
         (_: ResponseHeaders)
         (body: byte[])
         : Result<'response, string> =
         body |> System.Text.Encoding.UTF8.GetString |> decode
+
+    /// A `decodeResponse` for responses that need the headers: converts them to a `Map` before calling `decode`.
+    let decodeWithHeaders
+        (decode: Map<string, HeaderValue> -> byte[] -> Result<'response, string>)
+        (ResponseHeaders headers: ResponseHeaders)
+        (body: byte[])
+        : Result<'response, string> =
+        decode (toHeaderValues headers) body
 
     let requestErrorToString: RequestError -> string =
         function
