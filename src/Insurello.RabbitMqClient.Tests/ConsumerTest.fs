@@ -64,7 +64,7 @@ let ``Received message headers are readable after the message handler returns`` 
                 |> Async.AwaitTask
 
             Assert.Equal (
-                Some (RabbitMqClient.Consumer.HeaderValue.String "some value"),
+                Some (RabbitMqClient.HeaderValue.String "some value"),
                 RabbitMqClient.Consumer.messageHeaders (Seq.head receivedMessages)
                 |> Map.tryFind "some-header"
             )
@@ -159,42 +159,39 @@ let ``Received message headers of every AMQP type are converted`` () =
 
             let receivedHeaders = RabbitMqClient.Consumer.messageHeaders message
 
-            Assert.Equal<Map<string, RabbitMqClient.Consumer.HeaderValue>> (
+            Assert.Equal<Map<string, RabbitMqClient.HeaderValue>> (
                 Map [
-                    "string", RabbitMqClient.Consumer.HeaderValue.String "text"
-                    "bytes", RabbitMqClient.Consumer.HeaderValue.Bytes [| 1uy; 2uy |]
-                    "sbyte", RabbitMqClient.Consumer.HeaderValue.Integer -8L
-                    "byte", RabbitMqClient.Consumer.HeaderValue.Integer 8L
-                    "int16", RabbitMqClient.Consumer.HeaderValue.Integer -16L
-                    "uint16", RabbitMqClient.Consumer.HeaderValue.Integer 16L
-                    "int32", RabbitMqClient.Consumer.HeaderValue.Integer -32L
-                    "uint32", RabbitMqClient.Consumer.HeaderValue.Integer 32L
-                    "int64", RabbitMqClient.Consumer.HeaderValue.Integer -64L
-                    "float32", RabbitMqClient.Consumer.HeaderValue.Float 1.5
-                    "float", RabbitMqClient.Consumer.HeaderValue.Float 2.5
-                    "decimal", RabbitMqClient.Consumer.HeaderValue.Decimal 3.5m
-                    "bool", RabbitMqClient.Consumer.HeaderValue.Bool true
+                    "string", RabbitMqClient.HeaderValue.String "text"
+                    "bytes", RabbitMqClient.HeaderValue.Bytes [| 1uy; 2uy |]
+                    "sbyte", RabbitMqClient.HeaderValue.Integer -8L
+                    "byte", RabbitMqClient.HeaderValue.Integer 8L
+                    "int16", RabbitMqClient.HeaderValue.Integer -16L
+                    "uint16", RabbitMqClient.HeaderValue.Integer 16L
+                    "int32", RabbitMqClient.HeaderValue.Integer -32L
+                    "uint32", RabbitMqClient.HeaderValue.Integer 32L
+                    "int64", RabbitMqClient.HeaderValue.Integer -64L
+                    "float32", RabbitMqClient.HeaderValue.Float 1.5
+                    "float", RabbitMqClient.HeaderValue.Float 2.5
+                    "decimal", RabbitMqClient.HeaderValue.Decimal 3.5m
+                    "bool", RabbitMqClient.HeaderValue.Bool true
                     "timestamp",
-                    RabbitMqClient.Consumer.HeaderValue.Timestamp (
+                    RabbitMqClient.HeaderValue.Timestamp (
                         System.DateTime (2026, 12, 1, 0, 0, 0, System.DateTimeKind.Utc)
                     )
                     "list",
-                    RabbitMqClient.Consumer.HeaderValue.List [
-                        RabbitMqClient.Consumer.HeaderValue.String "a"
-                        RabbitMqClient.Consumer.HeaderValue.Integer 1L
+                    RabbitMqClient.HeaderValue.List [
+                        RabbitMqClient.HeaderValue.String "a"
+                        RabbitMqClient.HeaderValue.Integer 1L
                     ]
-                    "map",
-                    RabbitMqClient.Consumer.HeaderValue.Map (
-                        Map [ "key", RabbitMqClient.Consumer.HeaderValue.String "value" ]
-                    )
-                    "null", RabbitMqClient.Consumer.HeaderValue.Null
+                    "map", RabbitMqClient.HeaderValue.Map (Map [ "key", RabbitMqClient.HeaderValue.String "value" ])
+                    "null", RabbitMqClient.HeaderValue.Null
                 ],
                 receivedHeaders
             )
 
             // `DateTime` equality ignores Kind.
             match Map.tryFind "timestamp" receivedHeaders with
-            | Some (RabbitMqClient.Consumer.HeaderValue.Timestamp timestamp) ->
+            | Some (RabbitMqClient.HeaderValue.Timestamp timestamp) ->
                 Assert.Equal (System.DateTimeKind.Utc, timestamp.Kind)
 
             | other -> Assert.Fail $"Expected a timestamp, got %A{other}"

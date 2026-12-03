@@ -49,6 +49,63 @@ and UnexpectedConsumerUnregistered = {
 type InitException internal (message: string, cause: exn) =
     inherit System.Exception(message, cause)
 
+[<RequireQualifiedAccess>]
+type HeaderValue =
+    /// AMQP doesn't specify an encoding, decoded as UTF-8.
+    | String of string
+    | Bytes of byte[]
+    | Integer of int64
+    | Float of double
+    | Decimal of decimal
+    | Bool of bool
+    /// Kind is `Utc`.
+    | Timestamp of System.DateTime
+    | List of List<HeaderValue>
+    | Map of Map<string, HeaderValue>
+    | Null
+
+let rec private toHeaderValue: obj -> HeaderValue =
+    function
+    | null -> HeaderValue.Null
+    | :? (byte[]) as bytes -> HeaderValue.String (System.Text.Encoding.UTF8.GetString bytes)
+    | :? BinaryTableValue as binary -> HeaderValue.Bytes binary.Bytes
+    | :? sbyte as value -> HeaderValue.Integer (int64 value)
+    | :? byte as value -> HeaderValue.Integer (int64 value)
+    | :? int16 as value -> HeaderValue.Integer (int64 value)
+    | :? uint16 as value -> HeaderValue.Integer (int64 value)
+    | :? int32 as value -> HeaderValue.Integer (int64 value)
+    | :? uint32 as value -> HeaderValue.Integer (int64 value)
+    | :? int64 as value -> HeaderValue.Integer value
+    | :? float32 as value -> HeaderValue.Float (float value)
+    | :? float as value -> HeaderValue.Float value
+    | :? decimal as value -> HeaderValue.Decimal value
+    | :? bool as value -> HeaderValue.Bool value
+
+    | :? AmqpTimestamp as timestamp ->
+        HeaderValue.Timestamp (System.DateTimeOffset.FromUnixTimeSeconds(timestamp.UnixTime).UtcDateTime)
+
+    | :? System.Collections.Generic.IDictionary<string, obj> as map ->
+        map
+        |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
+        |> Map.ofSeq
+        |> HeaderValue.Map
+
+    | :? System.Collections.IList as list ->
+        list |> Seq.cast<obj> |> Seq.map toHeaderValue |> List.ofSeq |> HeaderValue.List
+
+    // RabbitMQ.Client only decodes to the types above.
+    | other -> HeaderValue.String (string other)
+
+let private toHeaderValues: System.Collections.Generic.IDictionary<string, obj> -> Map<string, HeaderValue> =
+    function
+    // RabbitMQ.Client gives null when a message has no headers.
+    | null -> Map.empty
+
+    | headers ->
+        headers
+        |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
+        |> Map.ofSeq
+
 module Connection =
 
     type Config = {
@@ -299,20 +356,6 @@ module Consumer =
         headers: System.Collections.Generic.IDictionary<string, obj>
         body: string
     }
-
-    and [<RequireQualifiedAccess>] HeaderValue =
-        /// AMQP doesn't specify an encoding, decoded as UTF-8.
-        | String of string
-        | Bytes of byte[]
-        | Integer of int64
-        | Float of double
-        | Decimal of decimal
-        | Bool of bool
-        /// Kind is `Utc`.
-        | Timestamp of System.DateTime
-        | List of List<HeaderValue>
-        | Map of Map<string, HeaderValue>
-        | Null
 
     type ReplyMessage = {
         headers: List<string * string>
@@ -765,45 +808,8 @@ module Consumer =
 
     let messageRoutingKey (ReceivedMessage (message, _): ReceivedMessage) : string = message.routingKey
 
-    let rec private toHeaderValue: obj -> HeaderValue =
-        function
-        | null -> HeaderValue.Null
-        | :? (byte[]) as bytes -> HeaderValue.String (System.Text.Encoding.UTF8.GetString bytes)
-        | :? BinaryTableValue as binary -> HeaderValue.Bytes binary.Bytes
-        | :? sbyte as value -> HeaderValue.Integer (int64 value)
-        | :? byte as value -> HeaderValue.Integer (int64 value)
-        | :? int16 as value -> HeaderValue.Integer (int64 value)
-        | :? uint16 as value -> HeaderValue.Integer (int64 value)
-        | :? int32 as value -> HeaderValue.Integer (int64 value)
-        | :? uint32 as value -> HeaderValue.Integer (int64 value)
-        | :? int64 as value -> HeaderValue.Integer value
-        | :? float32 as value -> HeaderValue.Float (float value)
-        | :? float as value -> HeaderValue.Float value
-        | :? decimal as value -> HeaderValue.Decimal value
-        | :? bool as value -> HeaderValue.Bool value
-        | :? AmqpTimestamp as timestamp ->
-            HeaderValue.Timestamp (System.DateTimeOffset.FromUnixTimeSeconds(timestamp.UnixTime).UtcDateTime)
-
-        | :? System.Collections.Generic.IDictionary<string, obj> as map ->
-            map
-            |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
-            |> Map.ofSeq
-            |> HeaderValue.Map
-
-        | :? System.Collections.IList as list ->
-            list |> Seq.cast<obj> |> Seq.map toHeaderValue |> List.ofSeq |> HeaderValue.List
-
-        // RabbitMQ.Client only decodes to the types above.
-        | other -> HeaderValue.String (string other)
-
     let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : Map<string, HeaderValue> =
-        match message.headers with
-        | null -> Map.empty
-
-        | headers ->
-            headers
-            |> Seq.map (fun (KeyValue (key, value)) -> key, toHeaderValue value)
-            |> Map.ofSeq
+        toHeaderValues message.headers
 
     let reply
         (replyMessage: ReplyMessage)
@@ -922,30 +928,25 @@ module RPC =
     open System.Collections.Concurrent
     open System.Threading
 
-    type RequestMessage = {
+    type RequestMessage<'response> = {
         queue: string
         headers: List<string * string>
         body: RequestBody
         timeout: System.TimeSpan
+        /// An `Error` becomes `ResponseDecodeFailed`. An error that the server reports, e.g. in a header, belongs in `'response`.
+        decodeResponse: ResponseDecoder<'response>
     }
 
     and RequestBody = Json of string
 
-    type ResponseHeaders = System.Collections.Generic.IDictionary<string, obj>
-
-    type RawResponseMessage = {
-        body: byte[]
-        headers: ResponseHeaders
-    }
-
-    type ResponseMessage = {
-        body: string
-        headers: ResponseHeaders
-    }
+    and ResponseDecoder<'response> =
+        | DecodeBody of (byte[] -> Result<'response, string>)
+        | DecodeWithHeaders of (Map<string, HeaderValue> -> byte[] -> Result<'response, string>)
 
     type RequestError =
         | RequestTimedOut of RequestTimedOutError
         | ConnectionInRecoveryMode of ConnectionInRecoveryModeError
+        | ResponseDecodeFailed of ResponseDecodeFailedError
         | UnexpectedError of UnexpectedError
 
     and RequestTimedOutError = {
@@ -956,12 +957,20 @@ module RPC =
 
     and ConnectionInRecoveryModeError = {
         clientName: string
+        toQueue: string
         replyCode: int
         replyText: string
     }
 
+    and ResponseDecodeFailedError = {
+        clientName: string
+        toQueue: string
+        reason: string
+    }
+
     and UnexpectedError = {
         clientName: string
+        toQueue: string
         thrownException: exn
     }
 
@@ -1146,143 +1155,137 @@ module RPC =
                 return Error exn
         }
 
-    let private requestRawInternal<'response>
-        (mapResponse: IReadOnlyBasicProperties -> byte[] -> 'response)
-        (Client model: Client)
-        : RequestMessage -> Async<Result<'response, RequestError>> =
-        fun message ->
-            task {
-                let messageId = System.Guid.NewGuid().ToString ()
+    let request (message: RequestMessage<'response>) (Client model: Client) : Async<Result<'response, RequestError>> =
+        task {
+            let messageId = System.Guid.NewGuid().ToString ()
 
-                let requestCompletionSource =
-                    TaskCompletionSource<_> TaskCreationOptions.RunContinuationsAsynchronously
+            let requestCompletionSource =
+                TaskCompletionSource<_> TaskCreationOptions.RunContinuationsAsynchronously
 
-                use requestTimeoutCancellationTokenSource =
-                    new CancellationTokenSource (message.timeout)
+            use requestTimeoutCancellationTokenSource =
+                new CancellationTokenSource (message.timeout)
 
-                // On received reply we will return from this function and `Dispose` will be called.
-                // `Dispose` will cancel the call to the callback.
-                use _cancellationRegistration =
-                    requestTimeoutCancellationTokenSource.Token.Register (
-                        callback =
-                            fun () ->
-                                // Ensure the pending request is removed to prevent memory leaks.
-                                model.pendingRequests.TryRemove messageId |> ignore
+            // On received reply we will return from this function and `Dispose` will be called.
+            // `Dispose` will cancel the call to the callback.
+            use _cancellationRegistration =
+                requestTimeoutCancellationTokenSource.Token.Register (
+                    callback =
+                        fun () ->
+                            // Ensure the pending request is removed to prevent memory leaks.
+                            model.pendingRequests.TryRemove messageId |> ignore
 
-                                // Try set timed out response.
-                                requestCompletionSource.TrySetResult TimedOut |> ignore
-                        , useSynchronizationContext = false
-                    )
+                            // Try set timed out response.
+                            requestCompletionSource.TrySetResult TimedOut |> ignore
+                    , useSynchronizationContext = false
+                )
 
-                try
-                    if model.pendingRequests.TryAdd (messageId, requestCompletionSource) then
-                        let contentType, requestBody =
-                            match message.body with
-                            | Json json -> "application/json", System.Text.Encoding.UTF8.GetBytes json
+            try
+                if model.pendingRequests.TryAdd (messageId, requestCompletionSource) then
+                    let contentType, requestBody =
+                        match message.body with
+                        | Json json -> "application/json", System.Text.Encoding.UTF8.GetBytes json
 
-                        let requestHeaders =
-                            message.headers
-                            |> Seq.map System.Collections.Generic.KeyValuePair<string, obj>
-                            |> System.Collections.Generic.Dictionary
+                    let requestHeaders =
+                        message.headers
+                        |> Seq.map System.Collections.Generic.KeyValuePair<string, obj>
+                        |> System.Collections.Generic.Dictionary
 
-                        do!
-                            model.consumer.Channel.BasicPublishAsync (
-                                exchange = "",
-                                routingKey = message.queue,
-                                // We don't care if the request message got routed or not as we're using timeout.
-                                mandatory = false,
-                                basicProperties =
-                                    BasicProperties (
-                                        ContentType = contentType,
-                                        Persistent = false,
-                                        MessageId = messageId,
-                                        ReplyTo = queueDirectReplyTo,
-                                        Headers = requestHeaders
-                                    ),
-                                body = requestBody
-                            )
+                    do!
+                        model.consumer.Channel.BasicPublishAsync (
+                            exchange = "",
+                            routingKey = message.queue,
+                            // We don't care if the request message got routed or not as we're using timeout.
+                            mandatory = false,
+                            basicProperties =
+                                BasicProperties (
+                                    ContentType = contentType,
+                                    Persistent = false,
+                                    MessageId = messageId,
+                                    ReplyTo = queueDirectReplyTo,
+                                    Headers = requestHeaders
+                                ),
+                            body = requestBody
+                        )
 
-                        // Wait until response received, timed out or the channel was shut down.
-                        match! requestCompletionSource.Task with
-                        | Replied (basicProperties, body) -> return Ok (mapResponse basicProperties body)
+                    // Wait until response received, timed out or the channel was shut down.
+                    match! requestCompletionSource.Task with
+                    | Replied (basicProperties, body) ->
+                        let decodeResult =
+                            match message.decodeResponse with
+                            | DecodeBody decode -> decode body
+                            | DecodeWithHeaders decode -> decode (toHeaderValues basicProperties.Headers) body
 
-                        | TimedOut ->
+                        match decodeResult with
+                        | Ok response -> return Ok response
+
+                        | Error reason ->
                             return
                                 Error (
-                                    RequestTimedOut {
+                                    ResponseDecodeFailed {
                                         clientName = model.clientName
                                         toQueue = message.queue
-                                        withTimeout = message.timeout
+                                        reason = reason
                                     }
                                 )
 
-                        | ChannelShutdown (replyCode, replyText) ->
-                            return
-                                Error (
-                                    ConnectionInRecoveryMode {
-                                        clientName = model.clientName
-                                        replyCode = replyCode
-                                        replyText = replyText
-                                    }
-                                )
-
-                    else
+                    | TimedOut ->
                         return
-                            failwith
-                                $"%s{model.clientName}: Message id %s{messageId} already added to pending requests. This shouldn't happen as the message id is a generated UUID and thus should be unique"
+                            Error (
+                                RequestTimedOut {
+                                    clientName = model.clientName
+                                    toQueue = message.queue
+                                    withTimeout = message.timeout
+                                }
+                            )
 
-                with
-                | :? Exceptions.AlreadyClosedException as exn ->
-                    // `AlreadyClosedException` is thrown when the connection is closed.
-                    // As we enforce connection recovery we can assume the connection is in
-                    // recovery mode when this happens.
+                    | ChannelShutdown (replyCode, replyText) ->
+                        return
+                            Error (
+                                ConnectionInRecoveryMode {
+                                    clientName = model.clientName
+                                    toQueue = message.queue
+                                    replyCode = replyCode
+                                    replyText = replyText
+                                }
+                            )
+
+                else
                     return
-                        Error (
-                            ConnectionInRecoveryMode {
-                                clientName = model.clientName
-                                replyCode = int exn.ShutdownReason.ReplyCode
-                                replyText = exn.ShutdownReason.ReplyText
-                            }
-                        )
+                        failwith
+                            $"%s{model.clientName}: Message id %s{messageId} already added to pending requests. This shouldn't happen as the message id is a generated UUID and thus should be unique"
 
-                | exn ->
-                    // Interpret all other exceptions as `UnexpectedError`.
-                    return
-                        Error (
-                            UnexpectedError {
-                                clientName = model.clientName
-                                thrownException = exn
-                            }
-                        )
+            with
+            | :? Exceptions.AlreadyClosedException as exn ->
+                // `AlreadyClosedException` is thrown when the connection is closed.
+                // As we enforce connection recovery we can assume the connection is in
+                // recovery mode when this happens.
+                return
+                    Error (
+                        ConnectionInRecoveryMode {
+                            clientName = model.clientName
+                            toQueue = message.queue
+                            replyCode = int exn.ShutdownReason.ReplyCode
+                            replyText = exn.ShutdownReason.ReplyText
+                        }
+                    )
 
-            }
-            |> Async.AwaitTask
+            | exn ->
+                // Interpret all other exceptions as `UnexpectedError`.
+                return
+                    Error (
+                        UnexpectedError {
+                            clientName = model.clientName
+                            toQueue = message.queue
+                            thrownException = exn
+                        }
+                    )
 
-    let private toRawResponseMessage (basicProperties: IReadOnlyBasicProperties) (body: byte[]) : RawResponseMessage = {
-        headers = basicProperties.Headers
-        body = body
-    }
+        }
+        |> Async.AwaitTask
 
-    let private toResponseMessage (basicProperties: IReadOnlyBasicProperties) (body: byte[]) : ResponseMessage = {
-        headers = basicProperties.Headers
-        body = System.Text.Encoding.UTF8.GetString body
-    }
-
-    let requestRaw (message: RequestMessage) (client: Client) : Async<Result<RawResponseMessage, RequestError>> =
-        message |> requestRawInternal toRawResponseMessage client
-
-    let request (message: RequestMessage) (client: Client) : Async<Result<ResponseMessage, RequestError>> =
-        message |> requestRawInternal toResponseMessage client
-
-    let responseHeaderAsString (key: string) (headers: ResponseHeaders) : Option<string> =
-        match headers.TryGetValue key with
-        | true, objectValue ->
-            match objectValue with
-            | :? array<byte> as bytes -> Some (System.Text.Encoding.UTF8.GetString bytes)
-
-            | _ -> None
-
-        | _ -> None
+    /// A `DecodeBody` for text responses such as JSON: decodes the body as a UTF-8 string first.
+    let decodeUtf8Body (decode: string -> Result<'response, string>) : ResponseDecoder<'response> =
+        DecodeBody (fun body -> body |> System.Text.Encoding.UTF8.GetString |> decode)
 
     let requestErrorToString: RequestError -> string =
         function
@@ -1290,10 +1293,13 @@ module RPC =
             $"%s{details.clientName}: Request to queue %s{details.toQueue} timed out after %d{int details.withTimeout.TotalSeconds} seconds"
 
         | ConnectionInRecoveryMode details ->
-            $"%s{details.clientName}: Connection in recovery mode. %d{details.replyCode} - %s{details.replyText}"
+            $"%s{details.clientName}: Connection in recovery mode during request to queue %s{details.toQueue}. %d{details.replyCode} - %s{details.replyText}"
+
+        | ResponseDecodeFailed details ->
+            $"%s{details.clientName}: Failed to decode the response from queue %s{details.toQueue}: %s{details.reason}"
 
         | UnexpectedError details ->
-            $"%s{details.clientName}: Unexpected exception. Details: %s{details.thrownException.ToString ()}"
+            $"%s{details.clientName}: Unexpected exception during request to queue %s{details.toQueue}. Details: %s{details.thrownException.ToString ()}"
 
 module Publish =
 
@@ -1327,6 +1333,7 @@ module Publish =
 
     and UnexpectedError = {
         clientName: string
+        toQueue: string
         thrownException: exn
     }
 
@@ -1489,6 +1496,7 @@ module Publish =
                     Error (
                         UnexpectedError {
                             clientName = model.clientName
+                            toQueue = message.queue
                             thrownException = exn
                         }
                     )
@@ -1507,4 +1515,4 @@ module Publish =
             $"%s{details.clientName}: Connection in recovery mode while trying to publish to queue %s{details.toQueue}. %d{details.replyCode} - %s{details.replyText}"
 
         | UnexpectedError details ->
-            $"%s{details.clientName}: Unexpected exception. Details: %s{details.thrownException.ToString ()}"
+            $"%s{details.clientName}: Unexpected exception while trying to publish to queue %s{details.toQueue}. Details: %s{details.thrownException.ToString ()}"
