@@ -80,6 +80,7 @@ let rec private toHeaderValue: obj -> HeaderValue =
     | :? float as value -> HeaderValue.Float value
     | :? decimal as value -> HeaderValue.Decimal value
     | :? bool as value -> HeaderValue.Bool value
+
     | :? AmqpTimestamp as timestamp ->
         HeaderValue.Timestamp (System.DateTimeOffset.FromUnixTimeSeconds(timestamp.UnixTime).UtcDateTime)
 
