@@ -95,8 +95,9 @@ let rec private toHeaderValue: obj -> HeaderValue =
     // RabbitMQ.Client only decodes to the types above.
     | other -> HeaderValue.String (string other)
 
-let private toHeaders: System.Collections.Generic.IDictionary<string, obj> -> Map<string, HeaderValue> =
+let private toHeaderValues: System.Collections.Generic.IDictionary<string, obj> -> Map<string, HeaderValue> =
     function
+    // RabbitMQ.Client gives null when a message has no headers.
     | null -> Map.empty
 
     | headers ->
@@ -807,7 +808,7 @@ module Consumer =
     let messageRoutingKey (ReceivedMessage (message, _): ReceivedMessage) : string = message.routingKey
 
     let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : Map<string, HeaderValue> =
-        toHeaders message.headers
+        toHeaderValues message.headers
 
     let reply
         (replyMessage: ReplyMessage)
@@ -936,7 +937,7 @@ module RPC =
 
     and RequestBody = Json of string
 
-    and ResponseHeaders = private ResponseHeaders of System.Collections.Generic.IDictionary<string, obj>
+    and [<Struct>] ResponseHeaders = private ResponseHeaders of System.Collections.Generic.IDictionary<string, obj>
 
     type RequestError =
         | RequestTimedOut of RequestTimedOutError
@@ -952,6 +953,7 @@ module RPC =
 
     and ConnectionInRecoveryModeError = {
         clientName: string
+        toQueue: string
         replyCode: int
         replyText: string
     }
@@ -964,6 +966,7 @@ module RPC =
 
     and UnexpectedError = {
         clientName: string
+        toQueue: string
         thrownException: exn
     }
 
@@ -1231,6 +1234,7 @@ module RPC =
                             Error (
                                 ConnectionInRecoveryMode {
                                     clientName = model.clientName
+                                    toQueue = message.queue
                                     replyCode = replyCode
                                     replyText = replyText
                                 }
@@ -1250,6 +1254,7 @@ module RPC =
                     Error (
                         ConnectionInRecoveryMode {
                             clientName = model.clientName
+                            toQueue = message.queue
                             replyCode = int exn.ShutdownReason.ReplyCode
                             replyText = exn.ShutdownReason.ReplyText
                         }
@@ -1261,6 +1266,7 @@ module RPC =
                     Error (
                         UnexpectedError {
                             clientName = model.clientName
+                            toQueue = message.queue
                             thrownException = exn
                         }
                     )
@@ -1268,8 +1274,9 @@ module RPC =
         }
         |> Async.AwaitTask
 
-    let responseHeaders (ResponseHeaders headers: ResponseHeaders) : Map<string, HeaderValue> = toHeaders headers
+    let responseHeaders (ResponseHeaders headers: ResponseHeaders) : Map<string, HeaderValue> = toHeaderValues headers
 
+    /// A `decode` for text responses such as JSON: decodes the body as a UTF-8 string and ignores the headers.
     let decodeUtf8Body
         (decode: string -> Result<'response, string>)
         (_: ResponseHeaders)
@@ -1283,13 +1290,13 @@ module RPC =
             $"%s{details.clientName}: Request to queue %s{details.toQueue} timed out after %d{int details.withTimeout.TotalSeconds} seconds"
 
         | ConnectionInRecoveryMode details ->
-            $"%s{details.clientName}: Connection in recovery mode. %d{details.replyCode} - %s{details.replyText}"
+            $"%s{details.clientName}: Connection in recovery mode during request to queue %s{details.toQueue}. %d{details.replyCode} - %s{details.replyText}"
 
         | ResponseDecodeFailed details ->
             $"%s{details.clientName}: Failed to decode the response from queue %s{details.toQueue}: %s{details.reason}"
 
         | UnexpectedError details ->
-            $"%s{details.clientName}: Unexpected exception. Details: %s{details.thrownException.ToString ()}"
+            $"%s{details.clientName}: Unexpected exception during request to queue %s{details.toQueue}. Details: %s{details.thrownException.ToString ()}"
 
 module Publish =
 
@@ -1323,6 +1330,7 @@ module Publish =
 
     and UnexpectedError = {
         clientName: string
+        toQueue: string
         thrownException: exn
     }
 
@@ -1485,6 +1493,7 @@ module Publish =
                     Error (
                         UnexpectedError {
                             clientName = model.clientName
+                            toQueue = message.queue
                             thrownException = exn
                         }
                     )
@@ -1503,4 +1512,4 @@ module Publish =
             $"%s{details.clientName}: Connection in recovery mode while trying to publish to queue %s{details.toQueue}. %d{details.replyCode} - %s{details.replyText}"
 
         | UnexpectedError details ->
-            $"%s{details.clientName}: Unexpected exception. Details: %s{details.thrownException.ToString ()}"
+            $"%s{details.clientName}: Unexpected exception while trying to publish to queue %s{details.toQueue}. Details: %s{details.thrownException.ToString ()}"
