@@ -933,12 +933,14 @@ module RPC =
         body: RequestBody
         timeout: System.TimeSpan
         /// An `Error` becomes `ResponseDecodeFailed`. An error that the server reports, e.g. in a header, belongs in `'response`.
-        decodeResponse: ResponseHeaders -> byte[] -> Result<'response, string>
+        decodeResponse: ResponseDecoder<'response>
     }
 
     and RequestBody = Json of string
 
-    and [<Struct>] ResponseHeaders = private ResponseHeaders of System.Collections.Generic.IDictionary<string, obj>
+    and ResponseDecoder<'response> =
+        | DecodeBody of (byte[] -> Result<'response, string>)
+        | DecodeWithHeaders of (Map<string, HeaderValue> -> byte[] -> Result<'response, string>)
 
     type RequestError =
         | RequestTimedOut of RequestTimedOutError
@@ -1207,7 +1209,12 @@ module RPC =
                     // Wait until response received, timed out or the channel was shut down.
                     match! requestCompletionSource.Task with
                     | Replied (basicProperties, body) ->
-                        match message.decodeResponse (ResponseHeaders basicProperties.Headers) body with
+                        let decodeResult =
+                            match message.decodeResponse with
+                            | DecodeBody decode -> decode body
+                            | DecodeWithHeaders decode -> decode (toHeaderValues basicProperties.Headers) body
+
+                        match decodeResult with
                         | Ok response -> return Ok response
 
                         | Error reason ->
@@ -1275,21 +1282,9 @@ module RPC =
         }
         |> Async.AwaitTask
 
-    /// A `decodeResponse` for text responses such as JSON: decodes the body as a UTF-8 string and ignores the headers.
-    let decodeUtf8Body
-        (decode: string -> Result<'response, string>)
-        (_: ResponseHeaders)
-        (body: byte[])
-        : Result<'response, string> =
-        body |> System.Text.Encoding.UTF8.GetString |> decode
-
-    /// A `decodeResponse` for responses that need the headers: converts them to a `Map` before calling `decode`.
-    let decodeWithHeaders
-        (decode: Map<string, HeaderValue> -> byte[] -> Result<'response, string>)
-        (ResponseHeaders headers: ResponseHeaders)
-        (body: byte[])
-        : Result<'response, string> =
-        decode (toHeaderValues headers) body
+    /// A `DecodeBody` for text responses such as JSON: decodes the body as a UTF-8 string first.
+    let decodeUtf8Body (decode: string -> Result<'response, string>) : ResponseDecoder<'response> =
+        DecodeBody (fun body -> body |> System.Text.Encoding.UTF8.GetString |> decode)
 
     let requestErrorToString: RequestError -> string =
         function

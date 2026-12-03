@@ -87,7 +87,7 @@ let private requestWithoutReply
         headers = []
         body = RabbitMqClient.RPC.Json "{}"
         timeout = System.TimeSpan.FromSeconds 30.
-        decodeResponse = fun _ body -> Ok body
+        decodeResponse = RabbitMqClient.RPC.DecodeBody Ok
     }
 
 [<Fact>]
