@@ -139,3 +139,59 @@ let ``Request decoder can read the reply headers`` () =
         finally
             managementApiClient.deleteQueue requestQueueName |> Async.RunSynchronously
     }
+
+[<Fact>]
+let ``Running a request Async twice sends two requests`` () =
+    let requestQueueName = Helpers.uniqueName "rpc-run-twice-requests"
+    let mutable receivedRequests = 0
+
+    async {
+        try
+            use! connection =
+                Helpers.connectionConfig (Helpers.uniqueName "rpc-run-twice")
+                |> RabbitMqClient.Connection.init Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance
+
+            do!
+                connection
+                |> RabbitMqClient.Consumer.init {
+                    queueName = requestQueueName
+                    bindings = []
+                    messageTimeToLive = None
+                    prefetchCount = 1us
+                    queueType = RabbitMqClient.Consumer.Quorum
+                    onMessageReceived =
+                        fun message ->
+                            async {
+                                let requestNumber = System.Threading.Interlocked.Increment &receivedRequests
+
+                                let! _ =
+                                    message
+                                    |> RabbitMqClient.Consumer.reply {
+                                        headers = []
+                                        body = RabbitMqClient.Consumer.Json $"%d{requestNumber}"
+                                    }
+
+                                do! RabbitMqClient.Consumer.ack message
+                            }
+                }
+                |> Async.Ignore
+
+            let! rpcClient = RabbitMqClient.RPC.init "TestRpcClient" connection
+
+            let request =
+                rpcClient
+                |> RabbitMqClient.RPC.request {
+                    queue = requestQueueName
+                    headers = []
+                    body = RabbitMqClient.RPC.Json "{}"
+                    timeout = System.TimeSpan.FromSeconds 10.
+                    decodeResponse = RabbitMqClient.RPC.decodeUtf8Body Ok
+                }
+
+            let! first = request
+            let! second = request
+
+            Assert.Equal<Result<string, RabbitMqClient.RPC.RequestError>> ([ Ok "1"; Ok "2" ], [ first; second ])
+        finally
+            managementApiClient.deleteQueue requestQueueName |> Async.RunSynchronously
+    }

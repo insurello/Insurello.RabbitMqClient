@@ -150,9 +150,7 @@ module Connection =
 
     and Endpoint = { host: string; port: int }
 
-    /// <summary>Initialize a connection against one of the configured RabbitMQ node endpoints.</summary>
-    /// <exception cref="InitException">On any thrown exception during initialization, e.g. no node endpoints were reachable. The inner exception holds the thrown exception.</exception>
-    let init (logger: ILogger) (config: Config) : Async<Connection> =
+    let private initTask (logger: ILogger) (config: Config) : Task<Connection> =
 
         let onUnexpectedEventAsTask clientTypeName clientName event =
             task {
@@ -315,13 +313,17 @@ module Connection =
                 return
                     raise (InitException ($"RabbitMqClient.Connection: Failed create connection %s{config.name}", exn))
         }
-        |> Async.AwaitTask
+
+    /// <summary>Initialize a connection against one of the configured RabbitMQ node endpoints.</summary>
+    /// <exception cref="InitException">On any thrown exception during initialization, e.g. no node endpoints were reachable. The inner exception holds the thrown exception.</exception>
+    let init (logger: ILogger) (config: Config) : Async<Connection> =
+        async { return! initTask logger config |> Async.AwaitTask }
 
     /// <summary>Initialize a connection against one of the configured RabbitMQ node endpoints.</summary>
     let tryInit (logger: ILogger) (config: Config) : Async<Result<Connection, InitException>> =
         async {
             try
-                let! connection = init logger config
+                let! connection = initTask logger config |> Async.AwaitTask
                 return Ok connection
 
             with :? InitException as exn ->
@@ -428,9 +430,7 @@ module Consumer =
         /// RabbitMQ requeues all unacked messages when the connection closes, so the message will be consumed again.
         | SkippedDueToConnectionClosed
 
-    /// <summary>Initializes a Consumer client. Declares and optionally binds the specified queue to an exchange, then starts consuming messages.</summary>
-    /// <exception cref="InitException">On any thrown exception during initialization. The inner exception holds the thrown exception.</exception>
-    let init (config: QueueConfig) (Connection model: Connection) : Async<Client> =
+    let private initTask (config: QueueConfig) (Connection model: Connection) : Task<Client> =
         task {
             try
                 let onUnexpectedEvent = model.onUnexpectedEvent "consumer" config.queueName
@@ -622,13 +622,17 @@ module Consumer =
                         InitException ($"RabbitMqClient.Consumer: Failed to consume queue %s{config.queueName}", exn)
                     )
         }
-        |> Async.AwaitTask
+
+    /// <summary>Initializes a Consumer client. Declares and optionally binds the specified queue to an exchange, then starts consuming messages.</summary>
+    /// <exception cref="InitException">On any thrown exception during initialization. The inner exception holds the thrown exception.</exception>
+    let init (config: QueueConfig) (connection: Connection) : Async<Client> =
+        async { return! initTask config connection |> Async.AwaitTask }
 
     /// <summary>Initializes a Consumer client. Declares and optionally binds the specified queue to an exchange, then starts consuming messages.</summary>
     let tryInit (config: QueueConfig) (connection: Connection) : Async<Result<Client, InitException>> =
         async {
             try
-                let! client = init config connection
+                let! client = initTask config connection |> Async.AwaitTask
                 return Ok client
 
             with :? InitException as exn ->
@@ -637,7 +641,7 @@ module Consumer =
 
     /// Closes the channel consuming messages.
     let close (Client model: Client) : Async<unit> =
-        model.consumer.Channel.CloseAsync () |> Async.AwaitTask
+        async { do! model.consumer.Channel.CloseAsync () |> Async.AwaitTask }
 
     let inline private logSkippedDueToConnectionClosed
         (operation: string)
@@ -811,10 +815,10 @@ module Consumer =
     let messageHeaders (ReceivedMessage (message, _): ReceivedMessage) : Map<string, HeaderValue> =
         toHeaderValues message.headers
 
-    let reply
+    let private replyTask
         (replyMessage: ReplyMessage)
         (ReceivedMessage (message, model): ReceivedMessage)
-        : Async<Result<unit, ReplyError>> =
+        : Task<Result<unit, ReplyError>> =
         task {
             match message.replyTo, message.messageId with
             | null, _ ->
@@ -912,7 +916,9 @@ module Consumer =
                                 }
                             )
         }
-        |> Async.AwaitTask
+
+    let reply (replyMessage: ReplyMessage) (message: ReceivedMessage) : Async<Result<unit, ReplyError>> =
+        async { return! replyTask replyMessage message |> Async.AwaitTask }
 
     let replyErrorToString: ReplyError -> string =
         function
@@ -994,9 +1000,7 @@ module RPC =
     [<Literal>]
     let private queueDirectReplyTo = "amq.rabbitmq.reply-to"
 
-    /// <summary>Initializes an RPC client.</summary>
-    /// <exception cref="InitException">On any thrown exception during initialization. The inner exception holds the thrown exception.</exception>
-    let init (clientName: string) (Connection model: Connection) : Async<Client> =
+    let private initTask (clientName: string) (Connection model: Connection) : Task<Client> =
         task {
             try
                 let pendingRequests: PendingRequests = ConcurrentDictionary ()
@@ -1142,20 +1146,27 @@ module RPC =
             with exn ->
                 return raise (InitException ($"RabbitMqClient.RPC: Failed to create client %s{clientName}", exn))
         }
-        |> Async.AwaitTask
+
+    /// <summary>Initializes an RPC client.</summary>
+    /// <exception cref="InitException">On any thrown exception during initialization. The inner exception holds the thrown exception.</exception>
+    let init (clientName: string) (connection: Connection) : Async<Client> =
+        async { return! initTask clientName connection |> Async.AwaitTask }
 
     /// <summary>Initializes an RPC client.</summary>
     let tryInit (clientName: string) (connection: Connection) : Async<Result<Client, InitException>> =
         async {
             try
-                let! client = init clientName connection
+                let! client = initTask clientName connection |> Async.AwaitTask
                 return Ok client
 
             with :? InitException as exn ->
                 return Error exn
         }
 
-    let request (message: RequestMessage<'response>) (Client model: Client) : Async<Result<'response, RequestError>> =
+    let private requestTask
+        (message: RequestMessage<'response>)
+        (Client model: Client)
+        : Task<Result<'response, RequestError>> =
         task {
             let messageId = System.Guid.NewGuid().ToString ()
 
@@ -1281,7 +1292,9 @@ module RPC =
                     )
 
         }
-        |> Async.AwaitTask
+
+    let request (message: RequestMessage<'response>) (client: Client) : Async<Result<'response, RequestError>> =
+        async { return! requestTask message client |> Async.AwaitTask }
 
     /// A `DecodeBody` for text responses such as JSON: decodes the body as a UTF-8 string first.
     let decodeUtf8Body (decode: string -> Result<'response, string>) : ResponseDecoder<'response> =
@@ -1344,9 +1357,7 @@ module Publish =
         channel: IChannel
     }
 
-    /// <summary>Initializes Publish client.</summary>
-    /// <exception cref="InitException">On any thrown exception during initialization. The inner exception holds the thrown exception.</exception>
-    let init (clientName: string) (Connection model: Connection) : Async<Client> =
+    let private initTask (clientName: string) (Connection model: Connection) : Task<Client> =
         task {
             try
                 let onUnexpectedEvent = model.onUnexpectedEvent "publish" clientName
@@ -1399,25 +1410,28 @@ module Publish =
             with exn ->
                 return raise (InitException ($"RabbitMqClient.Publish: Failed to create client %s{clientName}", exn))
         }
-        |> Async.AwaitTask
+
+    /// <summary>Initializes Publish client.</summary>
+    /// <exception cref="InitException">On any thrown exception during initialization. The inner exception holds the thrown exception.</exception>
+    let init (clientName: string) (connection: Connection) : Async<Client> =
+        async { return! initTask clientName connection |> Async.AwaitTask }
 
     /// <summary>Initializes a Publish client.</summary>
     let tryInit (clientName: string) (connection: Connection) : Async<Result<Client, InitException>> =
         async {
             try
-                let! client = init clientName connection
+                let! client = initTask clientName connection |> Async.AwaitTask
                 return Ok client
 
             with :? InitException as exn ->
                 return Error exn
         }
 
-    /// Publishes a message and awaits publisher confirmation.
     // References:
     // https://github.com/rabbitmq/rabbitmq-dotnet-client/issues/1818
     // https://github.com/rabbitmq/rabbitmq-dotnet-client/blob/87a4788e54cfb0745dd7b6e6a3456c2e1fa23b23/projects/Applications/PublisherConfirms/PublisherConfirms.cs
     // https://github.com/lukebakken/rabbitmq-dotnet-client-1721/blob/eae2aff74d2f2eca2e3e32e3d1a5f01aee461ef8/Program.cs
-    let publish (message: PublishMessage) (Client model: Client) : Async<Result<unit, PublishError>> =
+    let private publishTask (message: PublishMessage) (Client model: Client) : Task<Result<unit, PublishError>> =
         task {
             try
                 let messageId = System.Guid.NewGuid().ToString ()
@@ -1501,7 +1515,10 @@ module Publish =
                         }
                     )
         }
-        |> Async.AwaitTask
+
+    /// Publishes a message and awaits publisher confirmation.
+    let publish (message: PublishMessage) (client: Client) : Async<Result<unit, PublishError>> =
+        async { return! publishTask message client |> Async.AwaitTask }
 
     let publishErrorToString: PublishError -> string =
         function
